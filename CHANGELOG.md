@@ -4,8 +4,11 @@ User-visible changes, newest release first.
 
 ## [Unreleased]
 
-- Align CI and documentation dependency pin to `radoxv/codec` v0.1.1.
-- Align CI pins to `base` v0.2.2 and `tasks` v0.1.1 and enable two vlint checks for Windows FFI and vlib log leaks.
+## 0.1.1 — 2026-12-11
+
+- **`storage.pages`:** instantiate `collections.hash.HashMap[u64, int]` in package `init()` so downstream consumers importing only `storage.journal` compile cleanly under V 0.5.3 `-skip-unused`.
+- **`storage.journal`:** fence the journal (`j.fenced = true`) when explicit `sync()` fails on I/O or fault injection (matching `append()` and `snapshot()`), and reuse spare `mem_buf` capacity in `ensure_mem_extent()` instead of reallocating on every in-memory append.
+- Align CI and documentation dependency pins (`radoxv/base` v0.2.2, `radoxv/codec` v0.1.1, `radoxv/tasks` v0.1.1) and enable `vlint` 0.3.2 checks for Windows FFI and `vlib/log` leaks.
 
 ## 0.1.0 — 2026-12-11
 

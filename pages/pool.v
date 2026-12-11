@@ -5,6 +5,14 @@ import collections.hash
 import memory
 import sync.stdatomic
 
+// Work around V 0.5.3 -skip-unused dropping collections__hash__HashMap_u64__int
+// from generated C when downstream modules import storage.journal without calling
+// BufferPool methods directly.
+fn init() {
+	m := hash.HashMap[u64, int]{}
+	_ = m.len()
+}
+
 struct PoolIdCounter {
 mut:
 	next u64 = 1

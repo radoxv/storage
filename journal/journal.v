@@ -735,15 +735,26 @@ fn (mut j Journal) ensure_mem_extent(needed_bytes u64) ! {
 	if needed_bytes > u64(max_int) {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'memory journal extent overflow')
 	}
+	need_len := int(needed_bytes)
+	if need_len <= j.mem_buf.cap {
+		old_len := j.mem_buf.len
+		unsafe {
+			j.mem_buf.len = need_len
+		}
+		for i in old_len .. need_len {
+			j.mem_buf[i] = 0
+		}
+		return
+	}
 	mut new_cap := if j.mem_buf.cap == 0 { 256 } else { j.mem_buf.cap }
 	for u64(new_cap) < needed_bytes {
 		if new_cap > max_int / 2 {
-			new_cap = int(needed_bytes)
+			new_cap = need_len
 			break
 		}
 		new_cap *= 2
 	}
-	mut next := []u8{len: int(needed_bytes), cap: new_cap}
+	mut next := []u8{len: need_len, cap: new_cap}
 	for i in 0 .. j.mem_buf.len {
 		next[i] = j.mem_buf[i]
 	}
@@ -1585,8 +1596,14 @@ pub fn (mut j Journal) read_seq(seq u64) !Record {
 // sync executes the explicit OS persistence barrier and updates synced_seq().
 pub fn (mut j Journal) sync() ! {
 	j.check_writable()!
-	j.check_sync_fault()!
-	j.sync_backing()!
+	j.check_sync_fault() or {
+		j.fenced = true
+		return err
+	}
+	j.sync_backing() or {
+		j.fenced = true
+		return err
+	}
 	j.synced_seq_val = j.report.last_seq
 }
 
