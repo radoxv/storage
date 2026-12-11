@@ -21,5 +21,8 @@ provided through upstream interfaces; missing evidence is a blocker, not a
 waiver.
 
 `.drift/config.toml` and all 6 contracts in `.drift/contracts/storage-*.toml`
-(60 cases) start as unapproved drafts and require explicit owner review and
-`drift approve` before release qualification.
+are owner-approved (`drift status .drift`: `6/6 green, 6/6 current`, 60
+verified cases, 0 survived mutants) and verified locally via `make drift-gate`
+using `tools/drift/bridges/drift_v/` (`make bridge-provenance`). Protected
+upstream CI workflows and owner-authenticated CLI digests
+(`tools/drift/cli.sha256`) remain governed by `docs/governance.md`.

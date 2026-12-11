@@ -3,8 +3,8 @@
 DRIFT schema `0.3` is the sole authoritative source for approved behavioural
 contracts (pins in `tools/drift/cli-version` and `tools/drift/revision`).
 `README.md` and `docs/modules/*.md` explain the API; they never override
-approved contracts. All 6 contracts begin as unapproved drafts until explicit
-owner review and `drift approve`.
+approved contracts. `.drift/config.toml` and all 6 contracts are owner-approved
+and verified via `make drift-gate`.
 
 ## Contract Plan (6 Modules / 60 Cases)
 

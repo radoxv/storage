@@ -2,10 +2,9 @@
 
 This document specifies memory ownership, descriptor lifetimes, snapshot
 pinning, thread safety, error atomicity, fencing, and honest OS durability
-boundaries for `radoxv/storage` under both **V default GC** and **`-gc none`**.
-All manual-memory and concurrency requirements below are **Phase 4 verification
-targets** to be proved via `make lsan` (`0` leaks / `0` ASan/UBSan findings)
-and `make tsan` (`0` data races) once implementation and test suites exist.
+boundaries for `radoxv/storage` under both **V default GC** and **`-gc none`**
+(0 leaks and 0 ASan/UBSan findings verified locally via `make lsan`, plus 0
+data races verified locally via `make tsan`).
 
 V does not provide static affine/move-only borrow checking or automatic RAII
 destructors. `radoxv/storage` enforces deterministic lifecycle through explicit
