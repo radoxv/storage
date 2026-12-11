@@ -26,6 +26,7 @@ $if !windows {
 	fn C.getpid() i32
 } $else {
 	#flag windows -lbcrypt
+	#include <bcrypt.h>
 
 	@[typedef]
 	struct C.LARGE_INTEGER {

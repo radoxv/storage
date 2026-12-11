@@ -17,7 +17,7 @@ import sync
 import sync.stdatomic
 
 // version is the current library release version matching v.mod.
-pub const version = '0.1.1'
+pub const version = '0.1.2'
 
 // Superblock binary framing constants (Page 1 of data.pages).
 pub const store_superblock_magic = [u8(`S`), `T`, `S`, `B`]!
