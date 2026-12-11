@@ -1,0 +1,119 @@
+drift = "0.3"
+id = "storage-index"
+intent = "Verify CoW page-backed BPlusTree duplicate rejection, ordered key/value lazy RangeCursor scans across splits and fresh-pager reopen, interrupted-split atomicity, corrupt page detection, SMNF Manifest atomic monotonic version switching with table-list integrity, and directory/memory LsmTree tombstone/snapshot preservation under budgeted compaction in storage.index."
+
+[use]
+profile = "storage-api@1"
+
+[scope]
+surface = "storage.index"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["index/*.v"]
+
+[cases.btree-insert-duplicate-rejected-atomically]
+at = ["unit"]
+writes = []
+when.operation = "btree_insert_dup"
+when.text_arg = "k1"
+when.text_extra = "v1"
+then.ok = false
+then.error_code = "40410"
+then.category = "conflict"
+then.int_output = 1
+then.text_output = "v1"
+
+[cases.btree-put-range-order-and-fresh-pager-reopen]
+at = ["unit"]
+writes = []
+when.operation = "btree_range_reopen"
+when.int_limit = 12
+then.ok = true
+then.error_code = ""
+then.int_output = 6
+then.items = ["k02=v02", "k03=v03", "k04=v04", "k05=v05", "k06=v06", "k07=v07"]
+
+[cases.btree-corrupt-page-and-cow-split-interrupt-atomic]
+at = ["unit"]
+writes = []
+when.operation = "btree_corrupt_page"
+then.ok = false
+then.error_code = "40406"
+then.category = "corrupt"
+then.bool_output = true
+
+[cases.btree-invalid-range-and-zero-value-rejected]
+at = ["unit"]
+writes = []
+when.operation = "btree_invalid_range_and_zero"
+then.ok = false
+then.error_code = "40405"
+then.category = "invalid_input"
+then.int_output = 40402
+
+[cases.manifest-atomic-publish-strict-v-plus-one]
+at = ["unit"]
+writes = []
+when.operation = "manifest_monotonic_publish"
+then.ok = false
+then.error_code = "40407"
+then.category = "conflict"
+then.int_output = 2
+then.items = [2, 3]
+
+[cases.manifest-invalid-table-reference-preserves-prior-tables]
+at = ["unit"]
+writes = []
+when.operation = "manifest_invalid_ref"
+when.int_arg = 99
+then.ok = false
+then.error_code = "40407"
+then.category = "conflict"
+then.int_output = 1
+then.items = [1, 2]
+
+[cases.manifest-corrupt-checksum-rejected-on-reopen]
+at = ["unit"]
+writes = []
+when.operation = "manifest_corrupt_reopen"
+then.ok = false
+then.error_code = "40406"
+then.category = "corrupt"
+
+[cases.lsm-tombstone-hides-older-run-and-merges-runs]
+at = ["unit"]
+writes = []
+when.operation = "lsm_tombstone_compact"
+when.text_arg = "a"
+then.ok = true
+then.error_code = ""
+then.bool_output = false
+then.bool_secondary = true
+then.int_output = 2
+then.int_secondary = 1
+
+[cases.lsm-snapshot-preserved-across-overwrite-delete-and-compact]
+at = ["unit"]
+writes = []
+when.operation = "lsm_snapshot_compact"
+when.text_arg = "x"
+when.text_extra = "v1"
+then.ok = true
+then.error_code = ""
+then.text_output = "v1"
+then.bool_output = false
+then.int_output = 2
+
+[cases.lsm-compaction-budget-exceeded-rejected-atomically]
+at = ["unit"]
+writes = []
+when.operation = "lsm_budget_exceeded"
+when.int_limit = 1
+then.ok = false
+then.error_code = "40408"
+then.category = "limit_exceeded"
+then.int_output = 2
+then.bool_output = true

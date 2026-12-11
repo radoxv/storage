@@ -1,0 +1,111 @@
+drift = "0.3"
+id = "storage-core"
+intent = "Verify transactional KV Store two-phase WAL-before-MVCC commit/rollback atomicity, nested store-scoped Savepoint rollback/invalidation, read-only transaction enforcement, Snapshot Isolation write-conflict atomicity, disk-full error atomicity, bounded fallible Cursor clean-EOF and mid-scan error propagation, checkpoint-plus-crash-reopen with monotonic timestamps, context cancellation, safe close with open tx, and zero-value/unset fail-closed in root module storage."
+
+[use]
+profile = "storage-api@1"
+
+[scope]
+surface = "storage"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["*.v"]
+
+[cases.store-tx-commit-and-rollback-atomic]
+at = ["unit"]
+writes = []
+when.operation = "store_commit_rollback"
+then.ok = true
+then.error_code = ""
+then.text_output = "v1"
+then.bool_output = false
+then.int_output = 1
+
+[cases.store-nested-savepoint-rollback-and-scope]
+at = ["unit"]
+writes = []
+when.operation = "store_nested_savepoint"
+then.ok = false
+then.error_code = "40007"
+then.category = "invalid_input"
+then.text_output = "1"
+then.bool_output = false
+then.bool_secondary = true
+
+[cases.store-read-only-tx-rejects-write-atomically]
+at = ["unit"]
+writes = []
+when.operation = "store_read_only_write"
+then.ok = false
+then.error_code = "40005"
+then.category = "invalid_input"
+then.bool_output = false
+
+[cases.store-write-conflict-atomic-zero-wal-commit]
+at = ["unit"]
+writes = []
+when.operation = "store_write_conflict"
+then.ok = false
+then.error_code = "40006"
+then.category = "conflict"
+then.text_output = "w1"
+then.bool_output = false
+
+[cases.store-disk-full-commit-atomic]
+at = ["unit"]
+writes = []
+when.operation = "store_disk_full_atomic"
+then.ok = false
+then.error_code = "40008"
+then.category = "limit_exceeded"
+then.bool_output = false
+then.text_output = "seed"
+
+[cases.store-fallible-cursor-clean-eof-and-mid-scan-error]
+at = ["unit"]
+writes = []
+when.operation = "store_cursor_order_and_err"
+then.ok = false
+then.error_code = "40003"
+then.category = "closed"
+then.bool_output = true
+then.items = ["a=1", "b=2", "c=3"]
+
+[cases.store-checkpoint-crash-reopen-and-monotonic-ts]
+at = ["unit"]
+writes = []
+when.operation = "store_crash_reopen"
+then.ok = true
+then.error_code = ""
+then.text_output = "committed_val"
+then.bool_output = false
+then.bool_secondary = true
+then.items = ["k1=committed_val", "k3=post_reopen"]
+
+[cases.store-canceled-context-rejected]
+at = ["unit"]
+writes = []
+when.operation = "store_canceled_ctx"
+then.ok = false
+then.error_code = "40011"
+then.category = "canceled"
+
+[cases.store-closed-store-rejects-tx-safely]
+at = ["unit"]
+writes = []
+when.operation = "store_closed_with_tx"
+then.ok = false
+then.error_code = "40003"
+then.category = "closed"
+
+[cases.store-zero-value-and-unset-policy-rejected]
+at = ["unit"]
+writes = []
+when.operation = "store_zero_value"
+then.ok = false
+then.error_code = "40002"
+then.category = "invalid_input"
+then.int_output = 40001

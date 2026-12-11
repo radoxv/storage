@@ -1,0 +1,129 @@
+drift = "0.3"
+id = "storage-pages"
+intent = "Verify RFC 3720 CRC32C exact digest and bit-flip detection, page-ID swap detection, torn-write corruption detection, WAL-before-page LSN enforcement, FreePageMap exhaustion/double-free safety, Clock BufferPool pin protection with generational FrameHandles and write-through WAL enforcement, and unset/zero-value fail-closed in storage.pages."
+
+[use]
+profile = "storage-api@1"
+
+[scope]
+surface = "storage.pages"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["pages/*.v"]
+
+[cases.crc32c-golden-vector-and-bitflip-detected]
+at = ["unit"]
+writes = []
+when.operation = "crc32c_and_bitflip"
+when.text_arg = "123456789"
+when.int_input = 512
+then.ok = false
+then.error_code = "40205"
+then.category = "corrupt"
+then.int_output = 3808858755
+
+[cases.page-id-mismatch-swap-detected]
+at = ["unit"]
+writes = []
+when.operation = "page_swap_mismatch"
+when.int_input = 512
+then.ok = false
+then.error_code = "40205"
+then.category = "corrupt"
+then.int_output = 2
+
+[cases.pager-torn-write-and-max-page-size]
+at = ["unit"]
+writes = []
+when.operation = "pager_torn_write"
+when.int_input = 65536
+when.int_arg = 48
+then.ok = false
+then.error_code = "40205"
+then.category = "corrupt"
+then.int_output = 40209
+then.bool_output = true
+
+[cases.pager-wal-order-violation-rejected]
+at = ["unit"]
+writes = []
+when.operation = "pager_wal_order"
+when.int_input = 10
+when.int_limit = 5
+when.text_arg = "orig_v1"
+then.ok = false
+then.error_code = "40213"
+then.category = "conflict"
+then.text_output = "orig_v1"
+then.int_output = 1
+
+[cases.pager-unset-policy-and-bad-size-rejected]
+at = ["unit"]
+writes = []
+when.operation = "pager_invalid_config"
+when.int_input = 1000
+then.ok = false
+then.error_code = "40201"
+then.category = "invalid_input"
+then.bool_output = true
+
+[cases.pager-zero-value-rejected]
+at = ["unit"]
+writes = []
+when.operation = "pager_zero_value"
+then.ok = false
+then.error_code = "40202"
+then.category = "invalid_input"
+
+[cases.free-page-map-no-double-alloc-and-exhaustion]
+at = ["unit"]
+writes = []
+when.operation = "free_map_alloc_exhaust"
+when.int_limit = 3
+when.int_arg = 2
+then.ok = false
+then.error_code = "40206"
+then.category = "limit_exceeded"
+then.int_output = 2
+then.int_secondary = 3
+then.items = [1, 2, 3]
+
+[cases.free-page-map-double-free-rejected]
+at = ["unit"]
+writes = []
+when.operation = "free_map_double_free"
+when.int_limit = 4
+then.ok = false
+then.error_code = "40210"
+then.category = "conflict"
+then.int_output = 0
+then.int_secondary = 4
+
+[cases.buffer-pool-pin-prevents-clock-eviction-and-stale-handle]
+at = ["unit"]
+writes = []
+when.operation = "pool_pin_eviction"
+when.int_limit = 2
+then.ok = false
+then.error_code = "40208"
+then.category = "invalid_input"
+then.int_output = 1
+then.int_secondary = 2
+then.bool_output = true
+then.bool_secondary = false
+
+[cases.buffer-pool-all-pinned-and-write-through-wal-checked]
+at = ["unit"]
+writes = []
+when.operation = "pool_all_pinned"
+when.int_limit = 2
+when.text_arg = "pinned_p1"
+then.ok = false
+then.error_code = "40207"
+then.category = "unavailable"
+then.int_output = 2
+then.text_output = "pinned_p1"
+then.bool_output = true

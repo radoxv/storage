@@ -1,0 +1,115 @@
+drift = "0.3"
+id = "storage-mvcc"
+intent = "Verify strict MVCC Version visibility, distinct Read Committed vs Snapshot Isolation semantics, atomic two-phase prepare/publish/abort and First-Committer-Wins conflict detection (including inserts and tombstones), destroy-only pin release, exact 3-position Vacuum retention around deletes and zero-pin saturation, and snapshot/policy fail-closed checks in storage.mvcc."
+
+[use]
+profile = "storage-api@1"
+
+[scope]
+surface = "storage.mvcc"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["mvcc/*.v"]
+
+[cases.version-visibility-predicate-strict]
+at = ["unit"]
+writes = []
+when.operation = "version_visibility"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = false
+then.int_output = 4
+
+[cases.mvcc-snapshot-isolation-vs-read-committed]
+at = ["unit"]
+writes = []
+when.operation = "mvcc_snapshot_vs_rc"
+when.text_arg = "v1"
+when.text_extra = "v2"
+then.ok = true
+then.error_code = ""
+then.text_output = "v1|v2"
+then.bool_output = true
+
+[cases.mvcc-first-committer-wins-write-conflict-atomic]
+at = ["unit"]
+writes = []
+when.operation = "mvcc_write_conflict"
+then.ok = false
+then.error_code = "40504"
+then.category = "conflict"
+then.text_output = "a"
+then.bool_output = false
+then.bool_secondary = true
+
+[cases.mvcc-disjoint-concurrent-writes-both-commit-and-visible]
+at = ["unit"]
+writes = []
+when.operation = "mvcc_disjoint_commits"
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.int_secondary = 2
+then.items = ["v1", "v2"]
+
+[cases.mvcc-two-phase-prepare-abort-and-publish]
+at = ["unit"]
+writes = []
+when.operation = "mvcc_two_phase"
+then.ok = true
+then.error_code = ""
+then.bool_output = false
+then.bool_secondary = true
+then.text_output = "published"
+
+[cases.mvcc-destroy-only-tx-unpins-slot-and-horizon]
+at = ["unit"]
+writes = []
+when.operation = "mvcc_destroy_unpins"
+then.ok = true
+then.error_code = ""
+then.int_output = 0
+then.bool_output = true
+
+[cases.mvcc-vacuum-three-positions-around-delete]
+at = ["unit"]
+writes = []
+when.operation = "mvcc_vacuum_three_pos"
+then.ok = true
+then.error_code = ""
+then.text_output = "v1"
+then.bool_output = false
+then.bool_secondary = false
+then.int_output = 0
+
+[cases.mvcc-vacuum-reclaims-after-snapshot-close]
+at = ["unit"]
+writes = []
+when.operation = "mvcc_vacuum_reclaims"
+then.ok = true
+then.error_code = ""
+then.text_output = "v3"
+then.int_output = 2
+then.int_secondary = 1
+
+[cases.mvcc-cross-store-and-closed-snapshot-rejected]
+at = ["unit"]
+writes = []
+when.operation = "mvcc_bad_snapshot"
+then.ok = false
+then.error_code = "40506"
+then.category = "invalid_input"
+then.bool_output = true
+
+[cases.mvcc-zero-value-and-unset-policy-rejected]
+at = ["unit"]
+writes = []
+when.operation = "mvcc_zero_value"
+then.ok = false
+then.error_code = "40502"
+then.category = "invalid_input"
+then.int_output = 40501

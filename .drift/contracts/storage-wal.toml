@@ -1,0 +1,120 @@
+drift = "0.3"
+id = "storage-wal"
+intent = "Verify WLHD/SWAL header-protected u32-length framing, strict 2PL page locking, WAL-before-page flush enforcement, ARIES repeat-history redo and CLR-forced undo idempotency across restart, active-tx and dirty-page safe checkpointing with monotonic next_lsn, CommitGroup durability mismatch and preflight/sync fault outcomes, and unset/zero-value fail-closed in storage.wal."
+
+[use]
+profile = "storage-api@1"
+
+[scope]
+surface = "storage.wal"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["wal/*.v"]
+
+[cases.wal-lsn-monotonic-and-durable-watermark]
+at = ["unit"]
+writes = []
+when.operation = "wal_lsn_watermark"
+then.ok = true
+then.error_code = ""
+then.int_output = 3
+then.int_secondary = 0
+then.int_tertiary = 3
+
+[cases.wal-before-page-flush-and-page-lock-enforced]
+at = ["unit"]
+writes = []
+when.operation = "wal_before_page"
+then.ok = false
+then.error_code = "40307"
+then.category = "conflict"
+then.int_output = 40313
+then.bool_output = true
+
+[cases.wal-recovery-aries-redo-committed-undo-loser-with-clr]
+at = ["unit"]
+writes = []
+when.operation = "wal_redo_undo"
+when.text_arg = "after1"
+when.text_extra = "before2"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = true
+then.int_output = 1
+then.int_secondary = 1
+then.items = ["after1", "before2"]
+
+[cases.wal-recovery-idempotent-on-repeat]
+at = ["unit"]
+writes = []
+when.operation = "wal_recovery_idempotent"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.int_output = 0
+then.int_secondary = 0
+then.items = ["after1", "before2"]
+
+[cases.wal-recovery-torn-tail-truncate-and-mid-corrupt-fail]
+at = ["unit"]
+writes = []
+when.operation = "wal_torn_and_mid_corrupt"
+then.ok = false
+then.error_code = "40304"
+then.category = "corrupt"
+then.bool_output = true
+
+[cases.wal-checkpoint-unsafe-active-tx-and-dirty-page-rejected]
+at = ["unit"]
+writes = []
+when.operation = "wal_checkpoint_unsafe"
+then.ok = false
+then.error_code = "40306"
+then.category = "conflict"
+then.int_output = 40306
+then.int_secondary = 0
+
+[cases.wal-checkpoint-safe-preserves-next-lsn-and-recovery]
+at = ["unit"]
+writes = []
+when.operation = "wal_checkpoint_safe"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = true
+then.text_output = "after1"
+
+[cases.wal-commit-group-batch-durable-and-tier-mismatch]
+at = ["unit"]
+writes = []
+when.operation = "wal_commit_group_batch"
+when.int_limit = 3
+then.ok = true
+then.error_code = ""
+then.int_output = 3
+then.int_secondary = 40301
+then.bool_output = true
+
+[cases.wal-commit-group-sync-fault-marks-uncertain-not-durable]
+at = ["unit"]
+writes = []
+when.operation = "wal_commit_group_sync_fault"
+when.int_limit = 3
+then.ok = false
+then.error_code = "40308"
+then.category = "unavailable"
+then.int_output = 0
+then.bool_output = true
+
+[cases.wal-zero-value-and-unset-policy-rejected]
+at = ["unit"]
+writes = []
+when.operation = "wal_zero_value"
+then.ok = false
+then.error_code = "40302"
+then.category = "invalid_input"
+then.int_output = 40301

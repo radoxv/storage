@@ -1,0 +1,121 @@
+drift = "0.3"
+id = "storage-journal"
+intent = "Verify JRHD/JRNL header-protected framing, monotonic sequencing, honest append-vs-fsync durability, byte ceiling atomicity, torn-tail recovery modes, fail-closed mid-log and interior-length corruption, replay cursor corruption/cancellation handling, persisted aligned snapshots, and compaction-plus-reopen continuity in storage.journal."
+
+[use]
+profile = "storage-api@1"
+
+[scope]
+surface = "storage.journal"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["journal/*.v"]
+
+[cases.journal-append-monotonic-seq-and-read]
+at = ["unit"]
+writes = []
+when.operation = "journal_append_sync_read"
+when.samples = ["ev1", "ev2", "ev3"]
+then.ok = true
+then.error_code = ""
+then.int_output = 3
+then.int_secondary = 3
+then.bool_output = false
+then.bool_secondary = true
+then.items = ["ev1", "ev2", "ev3"]
+
+[cases.journal-unset-policy-rejected]
+at = ["unit"]
+writes = []
+when.operation = "journal_unset_policy"
+then.ok = false
+then.error_code = "40101"
+then.category = "invalid_input"
+
+[cases.journal-zero-value-rejected]
+at = ["unit"]
+writes = []
+when.operation = "journal_zero_value"
+then.ok = false
+then.error_code = "40102"
+then.category = "invalid_input"
+
+[cases.journal-max-bytes-limit-atomic]
+at = ["unit"]
+writes = []
+when.operation = "journal_max_bytes"
+when.int_limit = 128
+when.samples = ["aaaa", "bbbb", "cccc"]
+then.ok = false
+then.error_code = "40104"
+then.category = "limit_exceeded"
+then.int_output = 2
+then.items = ["aaaa", "bbbb"]
+
+[cases.journal-torn-tail-strict-fail]
+at = ["unit"]
+writes = []
+when.operation = "journal_torn_tail_strict"
+when.int_arg = 12
+then.ok = false
+then.error_code = "40106"
+then.category = "corrupt"
+
+[cases.journal-torn-tail-truncate-recovers-prefix]
+at = ["unit"]
+writes = []
+when.operation = "journal_torn_tail_truncate"
+when.int_arg = 12
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.int_secondary = 2
+then.bool_output = true
+then.items = ["ev1", "ev2"]
+
+[cases.journal-mid-log-and-interior-len-corruption-fails]
+at = ["unit"]
+writes = []
+when.operation = "journal_mid_log_corrupt"
+then.ok = false
+then.error_code = "40106"
+then.category = "corrupt"
+then.bool_output = true
+
+[cases.journal-replay-cursor-stops-on-corrupt-record]
+at = ["unit"]
+writes = []
+when.operation = "journal_replay_corrupt"
+then.ok = false
+then.error_code = "40106"
+then.category = "corrupt"
+then.int_output = 1
+then.text_output = "ev1"
+
+[cases.journal-snapshot-encode-tamper-and-misalign]
+at = ["unit"]
+writes = []
+when.operation = "journal_snapshot_verify"
+when.text_arg = "snap-state-v3"
+then.ok = false
+then.error_code = "40106"
+then.category = "corrupt"
+then.int_output = 3
+then.int_secondary = 40111
+then.text_output = "snap-state-v3"
+
+[cases.journal-compact-reopen-preserves-snapshot-suffix-and-next-seq]
+at = ["unit"]
+writes = []
+when.operation = "journal_compact_before"
+when.int_arg = 3
+when.text_arg = "snap2"
+then.ok = true
+then.error_code = ""
+then.int_output = 40111
+then.int_secondary = 5
+then.text_output = "snap2"
+then.items = ["ev3", "ev4", "ev5"]
