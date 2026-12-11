@@ -2,6 +2,7 @@ module journal
 
 import base.clock
 import base.errors
+import os
 import storage.pages
 
 $if !windows {
@@ -35,16 +36,12 @@ $if !windows {
 	fn C.CreateFileW(lpFileName &u16, dwDesiredAccess u32, dwShareMode u32, lpSecurityAttributes voidptr, dwCreationDisposition u32, dwFlagsAndAttributes u32, hTemplateFile voidptr) voidptr
 	fn C.ReadFile(hFile voidptr, lpBuffer voidptr, nNumberOfBytesToRead u32, lpNumberOfBytesRead &u32, lpOverlapped voidptr) bool
 	fn C.WriteFile(hFile voidptr, lpBuffer voidptr, nNumberOfBytesToWrite u32, lpNumberOfBytesWritten &u32, lpOverlapped voidptr) bool
-	fn C.FlushFileBuffers(hFile voidptr) bool
 	fn C.CloseHandle(hObject voidptr) bool
 	fn C.GetFileSizeEx(hFile voidptr, lpFileSize &C.LARGE_INTEGER) bool
 	fn C.SetFilePointerEx(hFile voidptr, liDistanceToMove C.LARGE_INTEGER, lpNewFilePointer &C.LARGE_INTEGER, dwMoveMethod u32) bool
 	fn C.SetEndOfFile(hFile voidptr) bool
 	fn C.MoveFileExW(lpExistingFileName &u16, lpNewFileName &u16, dwFlags u32) bool
 	fn C.DeleteFileW(lpFileName &u16) bool
-	fn C.BCryptGenRandom(hAlgorithm voidptr, pbBuffer &u8, cbBuffer u32, dwFlags u32) i32
-	fn C.GetCurrentProcessId() u32
-	fn C.GetTickCount64() u64
 
 	const win_generic_read = u32(0x80000000)
 	const win_generic_write = u32(0x40000000)
@@ -60,6 +57,7 @@ $if !windows {
 }
 
 fn c_path_copy(path string) ![]u8 {
+	_ = os.max_path_len
 	if path == '' {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'path must not be empty')
 	}
@@ -379,6 +377,7 @@ $if !windows {
 	}
 
 	fn file_sync_win(h voidptr) ! {
+		_ = os.max_path_len
 		if !C.FlushFileBuffers(h) {
 			return errors.new_literal(err_io_failed, .unavailable, 'FlushFileBuffers failed')
 		}
@@ -406,15 +405,14 @@ $if !windows {
 
 	fn os_entropy_u64() u64 {
 		mut val := u64(0)
-		rc := C.BCryptGenRandom(unsafe { nil }, unsafe { &u8(&val) }, u32(8), win_bcrypt_use_system_preferred_rng)
+		rc := C.BCryptGenRandom(unsafe { nil }, voidptr(&val), u32(8), win_bcrypt_use_system_preferred_rng)
 		if rc == 0 && val != 0 {
 			return val
 		}
 		mono := clock.monotonic_now().nanos()
-		ticks := C.GetTickCount64()
-		pid := u64(C.GetCurrentProcessId())
+		pid := u64(os.getpid())
 		addr := u64(voidptr(unsafe { &val }))
-		return mono ^ ticks ^ (pid << 32) ^ addr ^ val
+		return mono ^ (pid << 32) ^ addr ^ val
 	}
 
 	fn compact_replace_file_win(mut j Journal, data []u8) ! {

@@ -1,6 +1,7 @@
 module index
 
 import base.errors
+import os
 import storage.pages
 
 $if !windows {
@@ -33,7 +34,6 @@ $if !windows {
 	fn C.CreateFileW(lpFileName &u16, dwDesiredAccess u32, dwShareMode u32, lpSecurityAttributes voidptr, dwCreationDisposition u32, dwFlagsAndAttributes u32, hTemplateFile voidptr) voidptr
 	fn C.ReadFile(hFile voidptr, lpBuffer voidptr, nNumberOfBytesToRead u32, lpNumberOfBytesRead &u32, lpOverlapped voidptr) bool
 	fn C.WriteFile(hFile voidptr, lpBuffer voidptr, nNumberOfBytesToWrite u32, lpNumberOfBytesWritten &u32, lpOverlapped voidptr) bool
-	fn C.FlushFileBuffers(hFile voidptr) bool
 	fn C.CloseHandle(hObject voidptr) bool
 	fn C.GetFileSizeEx(hFile voidptr, lpFileSize &C.LARGE_INTEGER) bool
 	fn C.CreateDirectoryW(lpPathName &u16, lpSecurityAttributes voidptr) bool
@@ -376,6 +376,7 @@ $if !windows {
 }
 
 fn idx_file_exists(path string) !bool {
+	_ = os.max_path_len
 	$if !windows {
 		return file_exists_nix(path)
 	} $else {
