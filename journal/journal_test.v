@@ -670,6 +670,97 @@ fn test_failed_sync_during_append_fences_journal() ! {
 	j.close()!
 }
 
+fn test_explicit_sync_fault_fences_journal() ! {
+	mut j := open_memory(JournalConfig{
+		durability:       .buffered_write
+		checksum:         .crc32c
+		recovery:         .strict_fail
+		max_record_bytes: 1024
+		max_total_bytes:  65536
+	})!
+	defer {
+		j.destroy()
+	}
+	e1 := bytes_from_str('buffered-ev1')
+	defer {
+		unsafe { e1.free() }
+	}
+	e2 := bytes_from_str('after-fenced-sync')
+	defer {
+		unsafe { e2.free() }
+	}
+	m1 := j.append(e1)!
+	assert m1.seq == 1
+	assert !m1.synced
+	j.set_fault(pages.FaultSpec{
+		kind:      .io_sync_error
+		lifetime:  .one_shot
+		after_ops: 1
+	})!
+	if _ := j.sync() {
+		assert false
+	} else {
+		assert_err(err, err_io_failed, .unavailable)
+	}
+	// Explicit sync() failure must fence subsequent writes and syncs just like append/snapshot.
+	if _ := j.append(e2) {
+		assert false
+	} else {
+		assert_err(err, err_io_failed, .unavailable)
+	}
+	if _ := j.snapshot(e1) {
+		assert false
+	} else {
+		assert_err(err, err_io_failed, .unavailable)
+	}
+	if _ := j.sync() {
+		assert false
+	} else {
+		assert_err(err, err_io_failed, .unavailable)
+	}
+	mut r1 := j.read_seq(1)!
+	defer {
+		r1.destroy()
+	}
+	assert pages.equal_bytes(r1.payload_view(), e1)
+	j.close()!
+}
+
+fn test_memory_journal_ensure_extent_reuses_capacity() ! {
+	mut j := open_memory(JournalConfig{
+		durability:       .memory_only
+		checksum:         .crc32c
+		recovery:         .strict_fail
+		max_record_bytes: 1024
+		max_total_bytes:  65536
+	})!
+	defer {
+		j.destroy()
+	}
+	payload := bytes_from_str('abc')
+	defer {
+		unsafe { payload.free() }
+	}
+	// First append grows mem_buf beyond the 512B header to >= 1024B cap.
+	_ = j.append(payload)!
+	ptr_after_first := j.mem_buf.data
+	cap_after_first := j.mem_buf.cap
+	assert cap_after_first >= j.mem_buf.len + 64
+	// Subsequent appends within existing capacity must not reallocate mem_buf.
+	for _ in 0 .. 4 {
+		_ = j.append(payload)!
+	}
+	assert j.mem_buf.data == ptr_after_first
+	assert j.mem_buf.cap == cap_after_first
+	assert j.last_seq() == 5
+	mut r5 := j.read_seq(5)!
+	defer {
+		r5.destroy()
+	}
+	assert pages.equal_bytes(r5.payload_view(), payload)
+	j.close()!
+}
+
 fn test_failed_compact_before_preserves_live_fd_and_removes_tmp() ! {
 	if !os.exists('.build') {
 		os.mkdir('.build') or { errors.destroy_error(err) }
