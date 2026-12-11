@@ -70,11 +70,11 @@ radoxv/storage (Phase 03 — Core / Infra, Layer 3b):
 
 External runtime dependencies (zero cycles):
   radoxv/codec       (v0.1.0) ──► radoxv/kernels, radoxv/memory, radoxv/base
-  radoxv/tasks       (v0.1.0) ──► radoxv/collections, radoxv/memory, radoxv/base
+  radoxv/tasks       (v0.1.1) ──► radoxv/collections, radoxv/memory, radoxv/base
   radoxv/collections (v0.1.1) ──► radoxv/memory, radoxv/base
   radoxv/kernels     (v0.2.0) ──► radoxv/memory, radoxv/base
   radoxv/memory      (v0.1.0) ──► radoxv/base
-  radoxv/base        (v0.2.0) ──► vlib only
+  radoxv/base        (v0.2.2) ──► vlib only
 ```
 
 ### Runtime vs Dev Import Separation
