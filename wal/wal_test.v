@@ -397,6 +397,9 @@ fn test_wal_aries_redo_undo_clr_and_idempotency() ! {
 }
 
 fn test_wal_torn_tail_vs_mid_corrupt_and_file_reopen() ! {
+	if !os.exists('.build') {
+		os.mkdir('.build') or { errors.destroy_error(err) }
+	}
 	path := '.build/test_wal_reopen.wal'
 	if os.exists(path) {
 		os.rm(path)!
@@ -706,6 +709,9 @@ fn test_wal_commit_group_and_tsan_concurrency() ! {
 }
 
 fn test_wal_commit_sync_fault_fences_and_forbids_abort() ! {
+	if !os.exists('.build') {
+		os.mkdir('.build') or { errors.destroy_error(err) }
+	}
 	path := '.build/test_wal_commit_sync_fault.wal'
 	if os.exists(path) {
 		os.rm(path)!
@@ -958,6 +964,9 @@ fn test_wal_recovery_headroom_reopen_near_max_wal_bytes() ! {
 }
 
 fn test_wal_commit_group_rejects_different_instance_with_same_wal_id() ! {
+	if !os.exists('.build') {
+		os.mkdir('.build') or { errors.destroy_error(err) }
+	}
 	ctx := bctx.background()
 	path := '.build/test_wal_cg_instance.wal'
 	if os.exists(path) {

@@ -409,6 +409,25 @@ fn idx_ensure_dir(path string) ! {
 		if C.GetLastError() == win_error_already_exists {
 			return
 		}
+		// Recursively create intermediate parent directories on '/' or '\'.
+		mut prefix := []u16{len: w.len, cap: w.len}
+		defer {
+			unsafe { prefix.free() }
+		}
+		for i in 1 .. w.len - 1 {
+			ch := w[i]
+			if ch == u16(`/`) || ch == u16(`\\`) {
+				for j in 0 .. i {
+					prefix[j] = w[j]
+				}
+				prefix[i] = 0
+				_ = C.CreateDirectoryW(&u16(prefix.data), unsafe { nil })
+			}
+		}
+		if C.CreateDirectoryW(&u16(w.data), unsafe { nil })
+			|| C.GetLastError() == win_error_already_exists {
+			return
+		}
 		return errors.new_literal(err_io_failed, .unavailable, 'CreateDirectoryW failed')
 	}
 }

@@ -368,6 +368,9 @@ fn mapped_cb_verify(v memory.View[u8], user_data voidptr) ! {
 }
 
 fn test_file_backed_pager_and_inspect_mapped() ! {
+	if !os.exists('.build') {
+		os.mkdir('.build') or { errors.destroy_error(err) }
+	}
 	path := '.build/test_pager.db'
 	if os.exists(path) {
 		os.rm(path) or { errors.destroy_error(err) }

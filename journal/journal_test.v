@@ -231,6 +231,9 @@ fn test_append_read_limits_and_closed_semantics() ! {
 }
 
 fn test_file_backed_buffered_vs_sync_and_reopen() ! {
+	if !os.exists('.build') {
+		os.mkdir('.build') or { errors.destroy_error(err) }
+	}
 	jpath := '.build/test_journal_sync.jrnl'
 	if os.exists(jpath) {
 		os.rm(jpath) or { errors.destroy_error(err) }
@@ -375,6 +378,9 @@ fn test_torn_tail_mid_log_interior_len_and_zero_sector() ! {
 }
 
 fn test_snapshot_compaction_replay_and_export() ! {
+	if !os.exists('.build') {
+		os.mkdir('.build') or { errors.destroy_error(err) }
+	}
 	jpath := '.build/test_journal_compact.jrnl'
 	if os.exists(jpath) {
 		os.rm(jpath) or { errors.destroy_error(err) }
@@ -524,6 +530,9 @@ fn test_snapshot_compaction_replay_and_export() ! {
 }
 
 fn test_none_checksum_interior_length_overrun_does_not_truncate() ! {
+	if !os.exists('.build') {
+		os.mkdir('.build') or { errors.destroy_error(err) }
+	}
 	jpath := '.build/test_journal_none_cs_overrun.jrnl'
 	if os.exists(jpath) {
 		os.rm(jpath) or { errors.destroy_error(err) }
@@ -588,6 +597,9 @@ fn test_none_checksum_interior_length_overrun_does_not_truncate() ! {
 }
 
 fn test_failed_sync_during_append_fences_journal() ! {
+	if !os.exists('.build') {
+		os.mkdir('.build') or { errors.destroy_error(err) }
+	}
 	jpath := '.build/test_journal_sync_fence.jrnl'
 	if os.exists(jpath) {
 		os.rm(jpath) or { errors.destroy_error(err) }
@@ -659,6 +671,9 @@ fn test_failed_sync_during_append_fences_journal() ! {
 }
 
 fn test_failed_compact_before_preserves_live_fd_and_removes_tmp() ! {
+	if !os.exists('.build') {
+		os.mkdir('.build') or { errors.destroy_error(err) }
+	}
 	jpath := '.build/test_journal_compact_fault.jrnl'
 	tmp_path := jpath + '.tmp'
 	defer {
