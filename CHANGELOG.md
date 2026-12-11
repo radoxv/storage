@@ -4,6 +4,7 @@ User-visible changes, newest release first.
 
 ## [Unreleased]
 
+- Align CI and documentation dependency pin to `radoxv/codec` v0.1.1.
 - Align CI pins to `base` v0.2.2 and `tasks` v0.1.1 and enable two vlint checks for Windows FFI and vlib log leaks.
 
 ## 0.1.0 — 2026-12-11
