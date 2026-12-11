@@ -757,3 +757,90 @@ fn test_journal_id_entropy_non_trivial() ! {
 	assert j1.id() != j2.id()
 	assert j1.id() != 1
 }
+
+fn test_compacted_torn_tail_preserves_contiguous_seq_and_strict_reopen() ! {
+	cfg := mem_cfg(.truncate_corrupt_tail, .crc32c, 256, 4096)
+	strict_cfg := mem_cfg(.strict_fail, .crc32c, 256, 4096)
+	mut j := open_memory(cfg)!
+	defer {
+		j.destroy()
+	}
+	ev1 := [u8(`e`), `1`]
+	ev2 := [u8(`e`), `2`]
+	ev3 := [u8(`e`), `3`]
+	ev4 := [u8(`e`), `4`]
+	s2 := [u8(`s`), `2`]
+	defer {
+		unsafe {
+			ev1.free()
+			ev2.free()
+			ev3.free()
+			ev4.free()
+			s2.free()
+		}
+	}
+	j.append(ev1)!
+	j.append(ev2)!
+	mut snap := j.snapshot(s2)!
+	snap.destroy()
+	j.append(ev3)!
+	j.append(ev4)!
+	_ = j.compact_before(3)!
+
+	raw_sz := int(j.size_bytes())
+	mut raw := []u8{len: raw_sz, cap: raw_sz}
+	defer {
+		unsafe { raw.free() }
+	}
+	n := j.copy_raw_bytes_into(mut raw)!
+
+	// Case 1: tear trailing ev4 -> recovers ev3 (last_seq=3, next_seq=4), append gets seq 4, strict reopen succeeds.
+	mut j2 := open_memory_from_bytes(raw[..n - 10], cfg)!
+	defer {
+		j2.destroy()
+	}
+	assert j2.last_seq() == 3
+	assert j2.next_seq() == 4
+	assert j2.recovery_report().had_corrupt_tail
+	m4 := j2.append(ev4)!
+	assert m4.seq == 4
+
+	raw2_sz := int(j2.size_bytes())
+	mut raw2 := []u8{len: raw2_sz, cap: raw2_sz}
+	defer {
+		unsafe { raw2.free() }
+	}
+	n2 := j2.copy_raw_bytes_into(mut raw2)!
+	mut j3 := open_memory_from_bytes(raw2[..n2], strict_cfg)!
+	defer {
+		j3.destroy()
+	}
+	assert j3.first_seq() == 3
+	assert j3.last_seq() == 4
+	assert j3.next_seq() == 5
+
+	// Case 2: tear ev3 as well (0 retained events survive) -> recovers base last_seq=2, next_seq=3, append gets seq 3.
+	rec_sz := record_overhead_bytes + 2
+	mut j4 := open_memory_from_bytes(raw[..n - rec_sz - 10], cfg)!
+	defer {
+		j4.destroy()
+	}
+	assert j4.first_seq() == 0
+	assert j4.last_seq() == 2
+	assert j4.next_seq() == 3
+	m3 := j4.append(ev3)!
+	assert m3.seq == 3
+	raw4_sz := int(j4.size_bytes())
+	mut raw4 := []u8{len: raw4_sz, cap: raw4_sz}
+	defer {
+		unsafe { raw4.free() }
+	}
+	n4 := j4.copy_raw_bytes_into(mut raw4)!
+	mut j5 := open_memory_from_bytes(raw4[..n4], strict_cfg)!
+	defer {
+		j5.destroy()
+	}
+	assert j5.first_seq() == 3
+	assert j5.last_seq() == 3
+	assert j5.next_seq() == 4
+}

@@ -988,7 +988,6 @@ fn scan_and_recover(raw []u8, cfg JournalConfig) !(u64, RecoveryReport, []Journa
 	mut snapshot_seq := jrhd.snapshot_seq
 	mut truncated_tail_bytes := u64(0)
 	mut had_corrupt_tail := false
-	mut is_first_record := true
 
 	for pos < total_len {
 		rem := total_len - pos
@@ -1028,11 +1027,7 @@ fn scan_and_recover(raw []u8, cfg JournalConfig) !(u64, RecoveryReport, []Journa
 		}
 		if header_valid {
 			if rhdr.kind == 1 {
-				if is_first_record && jrhd.next_seq > 1 {
-					if rhdr.seq == 0 || rhdr.seq > jrhd.next_seq {
-						header_valid = false
-					}
-				} else if rhdr.seq != expected_next_event_seq {
+				if rhdr.seq != expected_next_event_seq {
 					header_valid = false
 				}
 			} else {
@@ -1134,22 +1129,16 @@ fn scan_and_recover(raw []u8, cfg JournalConfig) !(u64, RecoveryReport, []Journa
 		valid_records++
 		last_rec_offset = pos
 		expected_prev_offset = pos
-		is_first_record = false
 		pos += rec_total
 	}
 
-	final_next_seq := if expected_next_event_seq > jrhd.next_seq {
-		expected_next_event_seq
-	} else {
-		jrhd.next_seq
-	}
 	report := RecoveryReport{
 		journal_id:           jrhd.journal_id
 		valid_records:        valid_records
 		valid_bytes:          pos
 		first_seq:            first_event_seq
 		last_seq:             current_last_seq
-		next_seq:             final_next_seq
+		next_seq:             expected_next_event_seq
 		snapshot_seq:         snapshot_seq
 		truncated_tail_bytes: truncated_tail_bytes
 		had_corrupt_tail:     had_corrupt_tail
@@ -1758,7 +1747,7 @@ pub fn (mut j Journal) compact_before(seq_floor u64) !u64 {
 		}
 	}
 
-	encode_jrhd_header(mut new_buf[0..journal_file_header_bytes], j.jid, j.report.next_seq,
+	encode_jrhd_header(mut new_buf[0..journal_file_header_bytes], j.jid, seq_floor,
 		j.latest_snap.seq_val, u32(jsnp_len), has_crc)!
 	_ = encode_jsnp_frame(mut new_buf[journal_file_header_bytes..journal_file_header_bytes + jsnp_len],
 		j.jid, j.latest_snap.seq_val, j.latest_snap.payload, has_crc)!
