@@ -117,3 +117,9 @@ then.error_code = "40408"
 then.category = "limit_exceeded"
 then.int_output = 2
 then.bool_output = true
+
+[approval]
+behavior_ref = "dr2b:d4eb183b022a"
+assurance_ref = "dr2a:2d60c430546f"
+by = "Lukasz Radkiewicz"
+at = 2026-12-11T11:31:29Z

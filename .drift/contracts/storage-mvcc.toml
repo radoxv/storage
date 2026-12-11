@@ -113,3 +113,9 @@ then.ok = false
 then.error_code = "40502"
 then.category = "invalid_input"
 then.int_output = 40501
+
+[approval]
+behavior_ref = "dr2b:93f43df9c36d"
+assurance_ref = "dr2a:95e75a63b14a"
+by = "Lukasz Radkiewicz"
+at = 2026-12-11T11:31:29Z

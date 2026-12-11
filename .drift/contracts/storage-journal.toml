@@ -119,3 +119,9 @@ then.int_output = 40111
 then.int_secondary = 5
 then.text_output = "snap2"
 then.items = ["ev3", "ev4", "ev5"]
+
+[approval]
+behavior_ref = "dr2b:67ad8679034d"
+assurance_ref = "dr2a:9cb1c3abdc2a"
+by = "Lukasz Radkiewicz"
+at = 2026-12-11T11:31:29Z

@@ -127,3 +127,9 @@ then.category = "unavailable"
 then.int_output = 2
 then.text_output = "pinned_p1"
 then.bool_output = true
+
+[approval]
+behavior_ref = "dr2b:22a15bbbb7ef"
+assurance_ref = "dr2a:3b3724d1012a"
+by = "Lukasz Radkiewicz"
+at = 2026-12-11T11:31:29Z
