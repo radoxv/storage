@@ -4,6 +4,11 @@ User-visible changes, newest release first.
 
 ## [Unreleased]
 
+## 0.1.2
+
+- Include `<bcrypt.h>` in `storage.journal` so Windows MinGW GCC can compile calls to `BCryptGenRandom`.
+- Pin shared CI and release workflows to `v1.0.1` and the CI dependency `radoxv/kernels` to `v0.2.1`.
+
 ## 0.1.1 — 2026-12-11
 
 - **`storage.pages`:** instantiate `collections.hash.HashMap[u64, int]` in package `init()` so downstream consumers importing only `storage.journal` compile cleanly under V 0.5.3 `-skip-unused`.

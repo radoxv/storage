@@ -13,7 +13,7 @@ VMOD_NAME = re.compile(r"^\s*name:\s*'([^']+)'", re.M)
 
 # Strict per-module allowed runtime imports (Phase 03 Core/Infra DAG — Option C):
 # - External runtime dependencies ONLY (strictly acyclic Layer 1..3a upstream):
-#   radoxv/base (v0.2.2), radoxv/memory (v0.1.0), radoxv/kernels (v0.2.0, confined
+#   radoxv/base (v0.2.2), radoxv/memory (v0.1.0), radoxv/kernels (v0.2.1, confined
 #   strictly to Layer-0 storage.pages for bits.crc32c* and bytes.equal_bytes),
 #   radoxv/collections (v0.1.1), radoxv/codec (v0.1.1), radoxv/tasks (v0.1.1)
 # - Zero imports of downstream/peer/dev modules: flow, query, check, bench, wire,

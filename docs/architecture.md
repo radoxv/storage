@@ -72,7 +72,7 @@ External runtime dependencies (zero cycles):
   radoxv/codec       (v0.1.1) ──► radoxv/kernels, radoxv/memory, radoxv/base
   radoxv/tasks       (v0.1.1) ──► radoxv/collections, radoxv/memory, radoxv/base
   radoxv/collections (v0.1.1) ──► radoxv/memory, radoxv/base
-  radoxv/kernels     (v0.2.0) ──► radoxv/memory, radoxv/base
+  radoxv/kernels     (v0.2.1) ──► radoxv/memory, radoxv/base
   radoxv/memory      (v0.1.0) ──► radoxv/base
   radoxv/base        (v0.2.2) ──► vlib only
 ```
@@ -122,7 +122,7 @@ To keep the industrial V6 ecosystem cohesive with zero duplicated concepts:
    headers/frames (`STPG`, `JRHD`/`JRNL`/`JSNP`, `WLHD`/`SWAL`, `SMNF`/`LSST`,
    `STSB`, `KVTX`) reuse `codec.Writer` and `codec.Reader` directly.
 2. **Layer-0 confined `kernels.{bits,bytes}`:** Because `radoxv/codec` (`v0.1.1`)
-   already depends on Layer-2 `radoxv/kernels` (`v0.2.0`), `storage.pages`
+   already depends on Layer-2 `radoxv/kernels` (`v0.2.1`), `storage.pages`
    (Layer 0) delegates `crc32c` / `crc32c_init` / `crc32c_update` /
    `crc32c_finalize` directly to `kernels.bits` (hardware SSE4.2 with verified
    portable table fallback) and `equal_bytes` to `kernels.bytes`, while
