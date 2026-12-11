@@ -9,11 +9,11 @@ module pages
 import base.errors
 import codec
 import collections.bitset
-import collections.hash
 import kernels.bits
 import kernels.bytes
 import memory
 import memory.mapped
+import sync.stdatomic
 
 // Fixed binary layout constants for STPG pages.
 pub const page_magic = [u8(`S`), `T`, `P`, `G`]!
@@ -211,7 +211,16 @@ pub fn new_page(id PageId, kind PageKind, page_size int) !Page {
 		|| !memory.is_power_of_two(u64(page_size)) {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid page_size')
 	}
-	return errors.new_literal(0, .unsupported, 'interface draft: not implemented')
+	buf := []u8{len: page_size, cap: page_size}
+	return Page{
+		id:          id
+		kind:        kind
+		lsn_val:     0
+		pg_size:     page_size
+		payload_len: 0
+		buf:         buf
+		initialized: true
+	}
 }
 
 // page_id returns the page's identifier.
@@ -257,15 +266,31 @@ pub fn (p &Page) payload_view() []u8 {
 
 // set_payload updates the page payload and associated WAL LSN atomically.
 pub fn (mut p Page) set_payload(data []u8, lsn u64) ! {
-	_ = data
-	_ = lsn
-	return errors.new_literal(0, .unsupported, 'interface draft: not implemented')
+	if !p.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'page uninitialized')
+	}
+	if data.len > p.payload_cap() {
+		return errors.new_literal(err_buffer_too_small, .invalid_input, 'payload exceeds page capacity')
+	}
+	for i in 0 .. data.len {
+		p.buf[page_header_bytes + i] = data[i]
+	}
+	for i in page_header_bytes + data.len .. p.pg_size {
+		p.buf[i] = 0
+	}
+	p.payload_len = data.len
+	p.lsn_val = lsn
 }
 
 // set_kind updates the page's PageKind, rejecting .unset.
 pub fn (mut p Page) set_kind(k PageKind) ! {
-	_ = k
-	return errors.new_literal(0, .unsupported, 'interface draft: not implemented')
+	if !p.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'page uninitialized')
+	}
+	if k == .unset {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'page kind must not be unset')
+	}
+	p.kind = k
 }
 
 // destroy releases the owned page buffer idempotently under -gc none.
@@ -338,30 +363,79 @@ pub fn new_free_page_map(max_pages int) !FreePageMap {
 	if max_pages <= 0 {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'max_pages must be positive')
 	}
-	return errors.new_literal(0, .unsupported, 'interface draft: not implemented')
+	bs := bitset.new_bit_set(max_pages)!
+	return FreePageMap{
+		bits:        bs
+		max_pgs:     max_pages
+		alloc_count: 0
+		initialized: true
+	}
 }
 
 // allocate reserves the lowest free 1-based PageId, failing with err_disk_full when exhausted.
 pub fn (mut m FreePageMap) allocate() !PageId {
-	return errors.new_literal(0, .unsupported, 'interface draft: not implemented')
+	if !m.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'free page map uninitialized')
+	}
+	if m.alloc_count >= m.max_pgs {
+		return errors.new_literal(err_disk_full, .limit_exceeded, 'no free pages available')
+	}
+	for i in 0 .. m.max_pgs {
+		is_set := m.bits.test(i)!
+		if !is_set {
+			m.bits.set(i)!
+			m.alloc_count++
+			return PageId{
+				id: u64(i + 1)
+			}
+		}
+	}
+	return errors.new_literal(err_disk_full, .limit_exceeded, 'no free pages available')
 }
 
 // release returns an allocated PageId to the free bitmap, rejecting double-free with err_double_free.
 pub fn (mut m FreePageMap) release(id PageId) ! {
-	_ = id
-	return errors.new_literal(0, .unsupported, 'interface draft: not implemented')
+	if !m.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'free page map uninitialized')
+	}
+	if !id.is_valid() || id.raw() > u64(m.max_pgs) {
+		return errors.new_literal(err_invalid_page_id, .invalid_input, 'page id out of bounds')
+	}
+	idx := int(id.raw() - 1)
+	is_set := m.bits.test(idx)!
+	if !is_set {
+		return errors.new_literal(err_double_free, .conflict, 'page is already free')
+	}
+	m.bits.clear_bit(idx)!
+	m.alloc_count--
 }
 
 // mark_allocated marks a specific PageId allocated during recovery, rejecting duplicates.
 pub fn (mut m FreePageMap) mark_allocated(id PageId) ! {
-	_ = id
-	return errors.new_literal(0, .unsupported, 'interface draft: not implemented')
+	if !m.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'free page map uninitialized')
+	}
+	if !id.is_valid() || id.raw() > u64(m.max_pgs) {
+		return errors.new_literal(err_invalid_page_id, .invalid_input, 'page id out of bounds')
+	}
+	idx := int(id.raw() - 1)
+	is_set := m.bits.test(idx)!
+	if is_set {
+		return errors.new_literal(err_double_free, .conflict, 'page is already allocated')
+	}
+	m.bits.set(idx)!
+	m.alloc_count++
 }
 
 // is_allocated reports whether id is currently allocated (false if uninitialized or out of bounds).
 pub fn (m &FreePageMap) is_allocated(id PageId) bool {
-	_ = id
-	return false
+	if !m.initialized || !id.is_valid() || id.raw() > u64(m.max_pgs) {
+		return false
+	}
+	return m.bits.test(int(id.raw() - 1)) or {
+		errors.destroy_error(err)
+		false
+	}
 }
 
 // allocated_count returns the number of currently allocated pages.
@@ -397,14 +471,294 @@ pub fn (mut m FreePageMap) destroy() {
 // The memory.View[u8] is valid strictly during the callback invocation and must not escape.
 pub type MappedInspectFn = fn (memory.View[u8], voidptr) !
 
+struct PagerIdCounter {
+mut:
+	next u64 = 1
+}
+
+const pager_id_counter = PagerIdCounter{}
+
+fn next_pager_id() u64 {
+	ptr := unsafe { &u64(&pager_id_counter.next) }
+	for {
+		cur := stdatomic.load_u64(ptr)
+		if stdatomic.compare_and_swap_u64(ptr, cur, cur + 1) {
+			return cur
+		}
+	}
+	return 0
+}
+
+fn page_codec_limits(page_size int) codec.Limits {
+	return codec.Limits{
+		max_frame_bytes:   u64(page_size)
+		max_nesting_depth: 1
+		max_elements:      page_size
+		max_string_bytes:  u64(page_size)
+	}
+}
+
+fn byte_to_page_kind(v u8) !PageKind {
+	return match v {
+		1 { PageKind.free_page }
+		2 { PageKind.data_page }
+		3 { PageKind.index_leaf }
+		4 { PageKind.index_internal }
+		5 { PageKind.meta_page }
+		6 { PageKind.overflow_page }
+		else { errors.new_literal(err_corrupt_page, .corrupt, 'invalid page kind in header') }
+	}
+}
+
+struct RawParsedHeader {
+	magic_ok    bool
+	version     u16
+	kind        u8
+	flags       u8
+	raw_id      u64
+	page_lsn    u64
+	payload_len u32
+	checksum    u32
+}
+
+// Isolated narrow-scalar Result unwraps (no stack resource defers) per mem-narrow-result-leak.
+fn parse_page_header_raw(frame []u8, page_size int) !RawParsedHeader {
+	mut r := codec.new_reader(frame, .little, page_codec_limits(page_size)) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_corrupt_page, .corrupt, 'invalid page frame')
+	}
+	m0 := r.read_u8()!
+	m1 := r.read_u8()!
+	m2 := r.read_u8()!
+	m3 := r.read_u8()!
+	ver := r.read_u16_le()!
+	kind := r.read_u8()!
+	flags := r.read_u8()!
+	raw_id := r.read_u64_le()!
+	page_lsn := r.read_u64_le()!
+	payload_len := r.read_u32_le()!
+	checksum := r.read_u32_le()!
+	return RawParsedHeader{
+		magic_ok:    m0 == page_magic[0] && m1 == page_magic[1] && m2 == page_magic[2]
+			&& m3 == page_magic[3]
+		version:     ver
+		kind:        kind
+		flags:       flags
+		raw_id:      raw_id
+		page_lsn:    page_lsn
+		payload_len: payload_len
+		checksum:    checksum
+	}
+}
+
+fn encode_page_frame(mut frame []u8, page_size int, id PageId, kind PageKind, lsn u64, payload []u8, checksum_policy codec.ChecksumPolicy) ! {
+	if frame.len != page_size || payload.len > page_size - page_header_bytes {
+		return errors.new_literal(err_buffer_too_small, .invalid_input, 'invalid frame or payload size')
+	}
+	for i in 0 .. page_size {
+		frame[i] = 0
+	}
+	mut w := codec.new_writer_into(mut frame, .little, page_codec_limits(page_size))!
+	w.write_u8(page_magic[0])!
+	w.write_u8(page_magic[1])!
+	w.write_u8(page_magic[2])!
+	w.write_u8(page_magic[3])!
+	w.write_u16_le(page_format_version)!
+	w.write_u8(u8(kind))!
+	has_crc := checksum_policy == .crc32c
+	w.write_u8(if has_crc { u8(1) } else { u8(0) })!
+	w.write_u64_le(id.raw())!
+	w.write_u64_le(lsn)!
+	w.write_u32_le(u32(payload.len))!
+	w.write_u32_le(u32(0))!
+	for i in 0 .. payload.len {
+		frame[page_header_bytes + i] = payload[i]
+	}
+	if has_crc {
+		mut st := crc32c_init()
+		st = crc32c_update(st, frame[0..28])
+		st = crc32c_update(st, frame[32..page_size])
+		crc := crc32c_finalize(st)
+		frame[28] = u8(crc & u32(0xff))
+		frame[29] = u8((crc >> 8) & u32(0xff))
+		frame[30] = u8((crc >> 16) & u32(0xff))
+		frame[31] = u8((crc >> 24) & u32(0xff))
+	}
+}
+
+fn verify_page_frame(frame []u8, page_size int, expected_id PageId, checksum_policy codec.ChecksumPolicy) !PageHeader {
+	if frame.len != page_size {
+		return errors.new_literal(err_corrupt_page, .corrupt, 'truncated page frame')
+	}
+	raw := parse_page_header_raw(frame, page_size) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_corrupt_page, .corrupt, 'corrupt page header')
+	}
+	if !raw.magic_ok || raw.version != page_format_version {
+		return errors.new_literal(err_corrupt_page, .corrupt, 'invalid page magic or version')
+	}
+	kind := byte_to_page_kind(raw.kind)!
+	if (raw.flags & ~u8(1)) != 0 {
+		return errors.new_literal(err_corrupt_page, .corrupt, 'invalid page flags')
+	}
+	has_crc := (raw.flags & u8(1)) != 0
+	if has_crc != (checksum_policy == .crc32c) {
+		return errors.new_literal(err_corrupt_page, .corrupt, 'page checksum policy mismatch')
+	}
+	if !has_crc && raw.checksum != 0 {
+		return errors.new_literal(err_corrupt_page, .corrupt, 'unexpected non-zero checksum')
+	}
+	if raw.raw_id != expected_id.raw() {
+		return errors.new_literal(err_corrupt_page, .corrupt, 'page id mismatch')
+	}
+	if page_size < page_header_bytes || u64(raw.payload_len) > u64(page_size - page_header_bytes) {
+		return errors.new_literal(err_corrupt_page, .corrupt, 'payload length exceeds page capacity')
+	}
+	if has_crc {
+		mut st := crc32c_init()
+		st = crc32c_update(st, frame[0..28])
+		st = crc32c_update(st, frame[32..page_size])
+		computed := crc32c_finalize(st)
+		if computed != raw.checksum {
+			return errors.new_literal(err_corrupt_page, .corrupt, 'page checksum mismatch')
+		}
+	}
+	return PageHeader{
+		page_id:     expected_id
+		kind:        kind
+		page_lsn:    raw.page_lsn
+		payload_len: raw.payload_len
+		checksum:    raw.checksum
+		has_crc:     has_crc
+	}
+}
+
+fn is_slot_all_zeros(slot []u8) bool {
+	for b in slot {
+		if b != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+fn is_slot_explicit_free_page(slot []u8, page_size int, expected_id PageId, checksum_policy codec.ChecksumPolicy) bool {
+	if slot.len != page_size {
+		return false
+	}
+	hdr := verify_page_frame(slot, page_size, expected_id, checksum_policy) or {
+		errors.destroy_error(err)
+		return false
+	}
+	return hdr.kind == .free_page
+}
+
 // Pager manages fixed-size checksummed page I/O over an OS file or in-memory byte store.
 // Single owner; call close() / destroy() idempotently under -gc none.
 pub struct Pager {
 mut:
-	pager_id    u64
-	cfg         PagerConfig
-	closed      bool
-	initialized bool
+	pager_id        u64
+	cfg             PagerConfig
+	free_map        FreePageMap
+	alloc_gens      []u64
+	is_mem          bool
+	mem_buf         []u8
+	scratch         []u8
+	file_path       string
+	file_len        u64
+	fd              i32     = -1
+	win_handle      voidptr = unsafe { nil }
+	has_fault       bool
+	fault           FaultSpec
+	fault_read_ops  u64
+	fault_write_ops u64
+	fault_sync_ops  u64
+	reads           u64
+	writes          u64
+	syncs           u64
+	closed          bool
+	initialized     bool
+}
+
+fn (p &Pager) check_ready() ! {
+	if !p.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'pager uninitialized')
+	}
+	if p.closed {
+		return errors.new_literal(err_closed, .closed, 'pager is closed')
+	}
+}
+
+fn (p &Pager) page_offset(id PageId) !u64 {
+	return memory.checked_mul_u64(id.raw() - 1, u64(p.cfg.page_size)) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_overflow, .invalid_input, 'page offset overflow')
+	}
+}
+
+fn (mut p Pager) ensure_mem_extent(needed_bytes u64) ! {
+	if needed_bytes <= u64(p.mem_buf.len) {
+		return
+	}
+	if needed_bytes > u64(max_int) {
+		return errors.new_literal(err_overflow, .invalid_input, 'memory pager extent overflow')
+	}
+	mut next_buf := []u8{len: int(needed_bytes), cap: int(needed_bytes)}
+	for i in 0 .. p.mem_buf.len {
+		next_buf[i] = p.mem_buf[i]
+	}
+	if p.mem_buf.cap > 0 {
+		unsafe { p.mem_buf.free() }
+	}
+	p.mem_buf = next_buf
+}
+
+fn (mut p Pager) write_raw_bytes(offset u64, src []u8) ! {
+	end_off := offset + u64(src.len)
+	if p.is_mem {
+		p.ensure_mem_extent(end_off)!
+		for i in 0 .. src.len {
+			p.mem_buf[int(offset) + i] = src[i]
+		}
+		return
+	}
+	$if !windows {
+		file_pwrite_exact_nix(p.fd, src, offset)!
+	} $else {
+		file_pwrite_exact_win(p.win_handle, src, offset)!
+	}
+	if end_off > p.file_len {
+		p.file_len = end_off
+	}
+}
+
+fn (mut p Pager) read_raw_bytes(offset u64, mut dst []u8) ! {
+	if p.is_mem {
+		end_off := offset + u64(dst.len)
+		if end_off > u64(p.mem_buf.len) {
+			return errors.new_literal(err_corrupt_page, .corrupt, 'unexpected EOF reading memory page')
+		}
+		for i in 0 .. dst.len {
+			dst[i] = p.mem_buf[int(offset) + i]
+		}
+		return
+	}
+	$if !windows {
+		file_pread_exact_nix(p.fd, mut dst, offset)!
+	} $else {
+		file_pread_exact_win(p.win_handle, mut dst, offset)!
+	}
+}
+
+fn (mut p Pager) sync_backing() ! {
+	if p.is_mem {
+		return
+	}
+	$if !windows {
+		file_sync_nix(p.fd, p.cfg.durability)!
+	} $else {
+		file_sync_win(p.win_handle)!
+	}
 }
 
 // open_file opens or creates a file-backed Pager at path.
@@ -413,20 +767,188 @@ pub fn open_file(path string, cfg PagerConfig) !Pager {
 	if path == '' || cfg.durability == .memory_only {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid file pager config')
 	}
-	return errors.new_literal(0, .unsupported, 'interface draft: not implemented')
+	mut fd := i32(-1)
+	mut win_h := unsafe { nil }
+	mut file_sz := u64(0)
+	$if !windows {
+		fd, file_sz = file_open_nix(path, cfg.durability == .fsync_full)!
+	} $else {
+		win_h, file_sz = file_open_win(path)!
+	}
+	mut ok := false
+	defer {
+		if !ok {
+			$if !windows {
+				file_close_nix(fd) or { errors.destroy_error(err) }
+			} $else {
+				file_close_win(win_h) or { errors.destroy_error(err) }
+			}
+		}
+	}
+	max_bytes := memory.checked_mul_u64(cfg.max_pages, u64(cfg.page_size)) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_overflow, .invalid_input, 'pager size overflow')
+	}
+	if file_sz > max_bytes {
+		return errors.new_literal(err_overflow, .invalid_input, 'existing file exceeds max_pages')
+	}
+	mut fm := new_free_page_map(int(cfg.max_pages))!
+	defer {
+		if !ok {
+			fm.destroy()
+		}
+	}
+	mut scratch := []u8{len: cfg.page_size, cap: cfg.page_size}
+	defer {
+		if !ok {
+			unsafe { scratch.free() }
+		}
+	}
+	mut alloc_gens := []u64{len: int(cfg.max_pages), cap: int(cfg.max_pages)}
+	defer {
+		if !ok {
+			unsafe { alloc_gens.free() }
+		}
+	}
+	num_slots := int((file_sz + u64(cfg.page_size) - 1) / u64(cfg.page_size))
+	for slot in 0 .. num_slots {
+		off := u64(slot) * u64(cfg.page_size)
+		pid := PageId{
+			id: u64(slot + 1)
+		}
+		if off + u64(cfg.page_size) > file_sz {
+			fm.mark_allocated(pid)!
+			alloc_gens[slot] = 1
+			continue
+		}
+		$if !windows {
+			file_pread_exact_nix(fd, mut scratch, off)!
+		} $else {
+			file_pread_exact_win(win_h, mut scratch, off)!
+		}
+		if !is_slot_all_zeros(scratch)
+			&& !is_slot_explicit_free_page(scratch, cfg.page_size, pid, cfg.checksum) {
+			fm.mark_allocated(pid)!
+			alloc_gens[slot] = 1
+		}
+	}
+	ok = true
+	return Pager{
+		pager_id:    next_pager_id()
+		cfg:         cfg
+		free_map:    fm
+		alloc_gens:  alloc_gens
+		is_mem:      false
+		mem_buf:     []u8{}
+		scratch:     scratch
+		file_path:   path
+		file_len:    file_sz
+		fd:          fd
+		win_handle:  win_h
+		closed:      false
+		initialized: true
+	}
 }
 
 // open_memory opens an in-memory Pager supporting deterministic fault injection.
 pub fn open_memory(cfg PagerConfig) !Pager {
 	cfg.validate()!
-	return errors.new_literal(0, .unsupported, 'interface draft: not implemented')
+	mut fm := new_free_page_map(int(cfg.max_pages))!
+	mut ok := false
+	defer {
+		if !ok {
+			fm.destroy()
+		}
+	}
+	scratch := []u8{len: cfg.page_size, cap: cfg.page_size}
+	defer {
+		if !ok && scratch.cap > 0 {
+			unsafe { scratch.free() }
+		}
+	}
+	alloc_gens := []u64{len: int(cfg.max_pages), cap: int(cfg.max_pages)}
+	ok = true
+	return Pager{
+		pager_id:    next_pager_id()
+		cfg:         cfg
+		free_map:    fm
+		alloc_gens:  alloc_gens
+		is_mem:      true
+		mem_buf:     []u8{}
+		scratch:     scratch
+		closed:      false
+		initialized: true
+	}
 }
 
 // open_memory_from_bytes opens an in-memory Pager initialized from raw page image bytes.
 pub fn open_memory_from_bytes(raw []u8, cfg PagerConfig) !Pager {
-	_ = raw
 	cfg.validate()!
-	return errors.new_literal(0, .unsupported, 'interface draft: not implemented')
+	max_bytes := memory.checked_mul_u64(cfg.max_pages, u64(cfg.page_size)) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_overflow, .invalid_input, 'pager size overflow')
+	}
+	if u64(raw.len) > max_bytes {
+		return errors.new_literal(err_overflow, .invalid_input, 'raw image exceeds max_pages')
+	}
+	mut fm := new_free_page_map(int(cfg.max_pages))!
+	mut ok := false
+	defer {
+		if !ok {
+			fm.destroy()
+		}
+	}
+	mut mem := []u8{len: raw.len, cap: raw.len}
+	defer {
+		if !ok && mem.cap > 0 {
+			unsafe { mem.free() }
+		}
+	}
+	for i in 0 .. raw.len {
+		mem[i] = raw[i]
+	}
+	scratch := []u8{len: cfg.page_size, cap: cfg.page_size}
+	defer {
+		if !ok && scratch.cap > 0 {
+			unsafe { scratch.free() }
+		}
+	}
+	mut alloc_gens := []u64{len: int(cfg.max_pages), cap: int(cfg.max_pages)}
+	defer {
+		if !ok && alloc_gens.cap > 0 {
+			unsafe { alloc_gens.free() }
+		}
+	}
+	num_slots := (raw.len + cfg.page_size - 1) / cfg.page_size
+	for slot in 0 .. num_slots {
+		off := slot * cfg.page_size
+		pid := PageId{
+			id: u64(slot + 1)
+		}
+		if off + cfg.page_size > raw.len {
+			fm.mark_allocated(pid)!
+			alloc_gens[slot] = 1
+			continue
+		}
+		slot_slice := raw[off..off + cfg.page_size]
+		if !is_slot_all_zeros(slot_slice)
+			&& !is_slot_explicit_free_page(slot_slice, cfg.page_size, pid, cfg.checksum) {
+			fm.mark_allocated(pid)!
+			alloc_gens[slot] = 1
+		}
+	}
+	ok = true
+	return Pager{
+		pager_id:    next_pager_id()
+		cfg:         cfg
+		free_map:    fm
+		alloc_gens:  alloc_gens
+		is_mem:      true
+		mem_buf:     mem
+		scratch:     scratch
+		closed:      false
+		initialized: true
+	}
 }
 
 // id returns the process-unique non-zero identifier of this Pager instance.
@@ -446,252 +968,379 @@ pub fn (p &Pager) durability() DurabilityMode {
 
 // page_count returns the number of allocated page slots.
 pub fn (p &Pager) page_count() u64 {
-	return 0
+	if !p.initialized {
+		return 0
+	}
+	return u64(p.free_map.allocated_count())
+}
+
+// alloc_gen returns the per-slot allocation generation for id (0 if uninitialized or out of bounds).
+pub fn (p &Pager) alloc_gen(id PageId) u64 {
+	if !p.initialized || p.closed || !id.is_valid() || id.raw() > p.cfg.max_pages {
+		return 0
+	}
+	return p.alloc_gens[int(id.raw() - 1)]
 }
 
 // raw_size_bytes returns the current raw byte extent of the backing image.
 pub fn (p &Pager) raw_size_bytes() u64 {
-	return 0
+	if !p.initialized {
+		return 0
+	}
+	if p.is_mem {
+		return u64(p.mem_buf.len)
+	}
+	return p.file_len
 }
 
 // stats returns descriptive Pager counters.
 pub fn (p &Pager) stats() PagerStats {
 	return PagerStats{
-		page_size: p.cfg.page_size
-		max_pages: p.cfg.max_pages
-		closed:    p.closed
+		page_size:       p.cfg.page_size
+		allocated_pages: p.page_count()
+		max_pages:       p.cfg.max_pages
+		reads:           p.reads
+		writes:          p.writes
+		syncs:           p.syncs
+		closed:          p.closed
 	}
 }
 
 // copy_raw_bytes_into copies the raw backing image into dst, failing atomically if dst is too small.
 pub fn (p &Pager) copy_raw_bytes_into(mut dst []u8) !int {
-	_ = dst
-	return errors.new_literal(0, .unsupported, 'interface draft: not implemented')
+	p.check_ready()!
+	sz := p.raw_size_bytes()
+	if u64(dst.len) < sz {
+		return errors.new_literal(err_buffer_too_small, .invalid_input, 'destination buffer too small')
+	}
+	if sz == 0 {
+		return 0
+	}
+	if p.is_mem {
+		for i in 0 .. int(sz) {
+			dst[i] = p.mem_buf[i]
+		}
+		return int(sz)
+	}
+	mut sub := unsafe { dst[0..int(sz)] }
+	$if !windows {
+		file_pread_exact_nix(p.fd, mut sub, 0)!
+	} $else {
+		file_pread_exact_win(p.win_handle, mut sub, 0)!
+	}
+	return int(sz)
 }
 
 // set_fault installs a deterministic fault specification for subsequent I/O operations.
 pub fn (mut p Pager) set_fault(spec FaultSpec) ! {
+	p.check_ready()!
 	spec.validate()!
-	return errors.new_literal(0, .unsupported, 'interface draft: not implemented')
+	p.fault = spec
+	p.has_fault = true
+	p.fault_read_ops = 0
+	p.fault_write_ops = 0
+	p.fault_sync_ops = 0
 }
 
 // clear_fault removes any active fault specification.
-pub fn (mut p Pager) clear_fault() {}
+pub fn (mut p Pager) clear_fault() {
+	p.has_fault = false
+	p.fault = FaultSpec{}
+	p.fault_read_ops = 0
+	p.fault_write_ops = 0
+	p.fault_sync_ops = 0
+}
+
+fn (mut p Pager) write_scratch_with_faults(off u64) ! {
+	p.writes++
+	p.fault_write_ops++
+	if p.has_fault
+		&& (p.fault.kind == .disk_full || p.fault.kind == .io_write_error || p.fault.kind == .torn_write)
+		&& p.fault_write_ops >= p.fault.after_ops {
+		f := p.fault
+		if f.lifetime == .one_shot {
+			p.clear_fault()
+		}
+		match f.kind {
+			.disk_full {
+				return errors.new_literal(err_disk_full, .limit_exceeded, 'injected disk_full fault')
+			}
+			.io_write_error {
+				return errors.new_literal(err_io_failed, .unavailable, 'injected io_write_error fault')
+			}
+			.torn_write {
+				n := if f.torn_bytes < p.cfg.page_size { f.torn_bytes } else { p.cfg.page_size }
+				if n > 0 {
+					p.write_raw_bytes(off, p.scratch[0..n])!
+				}
+				return errors.new_literal(err_io_failed, .unavailable, 'injected torn_write fault')
+			}
+			else {}
+		}
+	}
+	p.write_raw_bytes(off, p.scratch[0..p.cfg.page_size])!
+	if p.cfg.durability == .fsync_data || p.cfg.durability == .fsync_full {
+		p.sync()!
+	}
+}
+
+fn (mut p Pager) write_frame_params(id PageId, kind PageKind, lsn u64, payload []u8) ! {
+	p.check_ready()!
+	if !p.is_page_allocated(id) {
+		return errors.new_literal(err_invalid_page_id, .invalid_input, 'page is not allocated')
+	}
+	if kind == .unset {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'page kind must not be unset')
+	}
+	encode_page_frame(mut p.scratch, p.cfg.page_size, id, kind, lsn, payload, p.cfg.checksum)!
+	off := p.page_offset(id)!
+	p.write_scratch_with_faults(off)!
+}
 
 // allocate_page reserves the lowest free page slot and initializes an empty valid header.
 pub fn (mut p Pager) allocate_page(kind PageKind) !PageId {
-	_ = kind
-	return errors.new_literal(0, .unsupported, 'interface draft: not implemented')
+	p.check_ready()!
+	if kind == .unset {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'page kind must not be unset')
+	}
+	id := p.free_map.allocate()!
+	p.write_frame_params(id, kind, 0, []u8{}) or {
+		p.free_map.release(id) or { errors.destroy_error(err) }
+		return err
+	}
+	p.alloc_gens[int(id.raw() - 1)]++
+	return id
 }
 
 // ensure_allocated ensures a specific PageId is allocated (for WAL redo recovery).
 // Fails closed if id exceeds max_pages or kind is .unset; idempotent if already allocated.
 pub fn (mut p Pager) ensure_allocated(id PageId, kind PageKind) ! {
-	_ = id
-	_ = kind
-	return errors.new_literal(0, .unsupported, 'interface draft: not implemented')
+	p.check_ready()!
+	if !id.is_valid() || id.raw() > p.cfg.max_pages {
+		return errors.new_literal(err_invalid_page_id, .invalid_input, 'page id out of bounds')
+	}
+	if kind == .unset {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'page kind must not be unset')
+	}
+	if p.free_map.is_allocated(id) {
+		return
+	}
+	p.free_map.mark_allocated(id)!
+	p.write_frame_params(id, kind, 0, []u8{}) or {
+		p.free_map.release(id) or { errors.destroy_error(err) }
+		return err
+	}
+	p.alloc_gens[int(id.raw() - 1)]++
 }
 
 // free_page releases an allocated page slot back to the free bitmap.
 pub fn (mut p Pager) free_page(id PageId) ! {
-	_ = id
-	return errors.new_literal(0, .unsupported, 'interface draft: not implemented')
+	p.check_ready()!
+	if !id.is_valid() || id.raw() > p.cfg.max_pages {
+		return errors.new_literal(err_invalid_page_id, .invalid_input, 'page id out of bounds')
+	}
+	if !p.free_map.is_allocated(id) {
+		return errors.new_literal(err_double_free, .conflict, 'page is already free')
+	}
+	off := p.page_offset(id)!
+	if p.cfg.zero_on_free {
+		for i in 0 .. p.cfg.page_size {
+			p.scratch[i] = 0
+		}
+		raw_sz := p.raw_size_bytes()
+		if u64(p.cfg.page_size) <= raw_sz && off <= raw_sz - u64(p.cfg.page_size) {
+			p.write_scratch_with_faults(off)!
+		}
+	} else {
+		encode_page_frame(mut p.scratch, p.cfg.page_size, id, .free_page, 0, []u8{},
+			p.cfg.checksum)!
+		p.write_scratch_with_faults(off)!
+	}
+	p.free_map.release(id)!
+	p.alloc_gens[int(id.raw() - 1)]++
 }
 
 // is_page_allocated reports whether id is currently allocated in p.
 pub fn (p &Pager) is_page_allocated(id PageId) bool {
-	_ = id
-	return false
+	if !p.initialized || p.closed {
+		return false
+	}
+	return p.free_map.is_allocated(id)
+}
+
+fn (mut p Pager) read_raw_frame(id PageId, mut dst []u8) ! {
+	p.check_ready()!
+	if !p.is_page_allocated(id) {
+		return errors.new_literal(err_invalid_page_id, .invalid_input, 'page is not allocated')
+	}
+	off := p.page_offset(id)!
+	p.reads++
+	p.fault_read_ops++
+	if p.has_fault && p.fault.kind == .io_read_error && p.fault_read_ops >= p.fault.after_ops {
+		if p.fault.lifetime == .one_shot {
+			p.clear_fault()
+		}
+		return errors.new_literal(err_io_failed, .unavailable, 'injected io_read_error fault')
+	}
+	p.read_raw_bytes(off, mut dst)!
+	if p.has_fault && p.fault.kind == .corrupt_byte && p.fault_read_ops >= p.fault.after_ops {
+		f := p.fault
+		if f.lifetime == .one_shot {
+			p.clear_fault()
+		}
+		if f.corrupt_offset >= 0 && f.corrupt_offset < dst.len {
+			dst[f.corrupt_offset] ^= f.corrupt_mask
+		}
+	}
 }
 
 // read_page reads and validates a fixed-size page from backing storage.
 pub fn (mut p Pager) read_page(id PageId) !Page {
-	_ = id
-	return errors.new_literal(0, .unsupported, 'interface draft: not implemented')
+	p.check_ready()!
+	mut frame := []u8{len: p.cfg.page_size, cap: p.cfg.page_size}
+	p.read_raw_frame(id, mut frame) or {
+		unsafe { frame.free() }
+		return err
+	}
+	hdr := verify_page_frame(frame, p.cfg.page_size, id, p.cfg.checksum) or {
+		unsafe { frame.free() }
+		return err
+	}
+	return Page{
+		id:          id
+		kind:        hdr.kind
+		lsn_val:     hdr.page_lsn
+		pg_size:     p.cfg.page_size
+		payload_len: int(hdr.payload_len)
+		buf:         frame
+		initialized: true
+	}
 }
 
 // read_page_into reads a validated page payload into caller-supplied dst without allocating.
 pub fn (mut p Pager) read_page_into(id PageId, mut dst []u8) !PageHeader {
-	_ = id
-	_ = dst
-	return errors.new_literal(0, .unsupported, 'interface draft: not implemented')
+	p.check_ready()!
+	p.read_raw_frame(id, mut p.scratch)!
+	hdr := verify_page_frame(p.scratch, p.cfg.page_size, id, p.cfg.checksum)!
+	if dst.len < int(hdr.payload_len) {
+		return errors.new_literal(err_buffer_too_small, .invalid_input, 'destination buffer too small')
+	}
+	for i in 0 .. int(hdr.payload_len) {
+		dst[i] = p.scratch[page_header_bytes + i]
+	}
+	return hdr
 }
 
 // write_page serializes, checksums, and persists page according to PagerConfig.durability.
 pub fn (mut p Pager) write_page(page &Page) ! {
-	_ = page
-	return errors.new_literal(0, .unsupported, 'interface draft: not implemented')
+	p.check_ready()!
+	if !page.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'page uninitialized')
+	}
+	if page.pg_size != p.cfg.page_size {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'page size mismatch')
+	}
+	p.write_frame_params(page.id, page.kind, page.lsn_val, page.payload_view())!
 }
 
 // write_page_checked enforces WAL-before-page ordering (page.lsn <= durable_wal_lsn) before writing.
 pub fn (mut p Pager) write_page_checked(page &Page, durable_wal_lsn u64) ! {
-	_ = page
-	_ = durable_wal_lsn
-	return errors.new_literal(0, .unsupported, 'interface draft: not implemented')
+	p.check_ready()!
+	if !page.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'page uninitialized')
+	}
+	if page.pg_size != p.cfg.page_size {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'page size mismatch')
+	}
+	if page.lsn_val > durable_wal_lsn {
+		return errors.new_literal(err_wal_order_violation, .conflict, 'page lsn exceeds durable wal lsn')
+	}
+	p.write_page(page)!
 }
 
 // sync executes the explicit OS persistence barrier for the pager backing file.
 pub fn (mut p Pager) sync() ! {
-	return errors.new_literal(0, .unsupported, 'interface draft: not implemented')
+	p.check_ready()!
+	p.syncs++
+	p.fault_sync_ops++
+	if p.has_fault && p.fault.kind == .io_sync_error && p.fault_sync_ops >= p.fault.after_ops {
+		if p.fault.lifetime == .one_shot {
+			p.clear_fault()
+		}
+		return errors.new_literal(err_io_failed, .unavailable, 'injected io_sync_error fault')
+	}
+	p.sync_backing()!
 }
 
 // inspect_file_mapped maps a file-backed Pager read-only for the duration of cb, then unmaps
 // deterministically before returning so no mapping outlives pager mutations or Windows closes.
 pub fn (p &Pager) inspect_file_mapped(fallback mapped.FallbackMode, cb MappedInspectFn, user_data voidptr) ! {
-	_ = fallback
-	_ = cb
-	_ = user_data
-	return errors.new_literal(0, .unsupported, 'interface draft: not implemented')
+	p.check_ready()!
+	if p.is_mem || p.file_path == '' {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'memory pager cannot be file-mapped')
+	}
+	if fallback == .unset || voidptr(cb) == unsafe { nil } {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid mapped inspect arguments')
+	}
+	mut m := mapped.open_with_options(p.file_path, mapped.OpenOptions{
+		access:   .read_only
+		fallback: fallback
+	})!
+	defer {
+		m.close()
+	}
+	v := m.view(0, m.len())!
+	cb(v, user_data)!
 }
 
 // close flushes and closes the underlying OS file descriptor idempotently.
 pub fn (mut p Pager) close() ! {
+	if !p.initialized || p.closed {
+		p.closed = true
+		return
+	}
 	p.closed = true
+	if !p.is_mem {
+		$if !windows {
+			if p.fd >= 0 {
+				fd := p.fd
+				p.fd = -1
+				file_close_nix(fd)!
+			}
+		} $else {
+			if p.win_handle != unsafe { nil } && p.win_handle != voidptr(-1) {
+				h := p.win_handle
+				p.win_handle = unsafe { nil }
+				file_close_win(h)!
+			}
+		}
+	}
 }
 
 // destroy closes the pager and releases all owned heap memory idempotently under -gc none.
 pub fn (mut p Pager) destroy() {
-	p.closed = true
+	if !p.initialized {
+		p.closed = true
+		return
+	}
+	p.close() or { errors.destroy_error(err) }
 	p.initialized = false
-}
-
-// FrameHandle is an opaque generational pin token bound to one BufferPool frame and PageId.
-// Stale, unpinned, evicted, or cross-pool handles fail closed with err_not_pinned.
-pub struct FrameHandle {
-	pool_id    u64
-	frame_idx  int
-	pg_id      PageId
-	generation u64
-	valid      bool
-}
-
-// page_id returns the PageId associated with h.
-pub fn (h FrameHandle) page_id() PageId {
-	return h.pg_id
-}
-
-// is_valid reports whether h carries non-zero pool, page, and generation metadata.
-pub fn (h FrameHandle) is_valid() bool {
-	return h.valid && h.pool_id > 0 && h.pg_id.is_valid() && h.generation > 0
-}
-
-// BufferPoolConfig configures a pinned Clock BufferPool bound to one Pager.
-pub struct BufferPoolConfig {
-pub:
-	pool_capacity      int
-	dirty_flush_policy DirtyFlushPolicy
-	hash_seed          hash.HashSeed
-}
-
-// validate verifies BufferPoolConfig bounds and explicit dirty flush policy.
-pub fn (c BufferPoolConfig) validate() ! {
-	if c.pool_capacity <= 0 || c.dirty_flush_policy == .unset {
-		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid buffer pool config')
+	p.free_map.destroy()
+	if p.alloc_gens.cap > 0 {
+		unsafe { p.alloc_gens.free() }
 	}
-}
-
-// BufferPoolStats captures BufferPool residency, pin, dirty, and eviction counters.
-pub struct BufferPoolStats {
-pub:
-	capacity      int
-	resident      int
-	pinned_frames int
-	dirty_frames  int
-	min_dirty_lsn u64
-	hits          u64
-	misses        u64
-	evictions     u64
-	flushes       u64
-}
-
-// BufferPool caches fixed-size pages with pin-protected Clock eviction.
-// Binds to pager.id() without retaining &Pager; call destroy() idempotently under -gc none.
-pub struct BufferPool {
-mut:
-	pool_id     u64
-	pager_id    u64
-	pg_size     int
-	cap         int
-	initialized bool
-}
-
-// new_buffer_pool constructs a BufferPool bound to pager's identity and page size.
-pub fn new_buffer_pool(pager &Pager, cfg BufferPoolConfig) !BufferPool {
-	_ = pager
-	cfg.validate()!
-	return errors.new_literal(0, .unsupported, 'interface draft: not implemented')
-}
-
-// pin ensures id is resident and increments its pin count, enforcing durable_wal_lsn on any
-// dirty victim evicted by Clock sweep. Returns a generational FrameHandle.
-pub fn (mut bp BufferPool) pin(mut pager Pager, id PageId, durable_wal_lsn u64) !FrameHandle {
-	_ = pager
-	_ = id
-	_ = durable_wal_lsn
-	return errors.new_literal(0, .unsupported, 'interface draft: not implemented')
-}
-
-// unpin decrements the pinned frame's count and optionally marks it dirty at new_lsn.
-// Under DirtyFlushPolicy.write_through, dirty unpin immediately flushes the page to pager
-// respecting durable_wal_lsn (failing atomically on WAL ordering violation without losing pin state).
-pub fn (mut bp BufferPool) unpin(mut pager Pager, handle FrameHandle, dirty bool, new_lsn u64, durable_wal_lsn u64) ! {
-	_ = pager
-	_ = handle
-	_ = dirty
-	_ = new_lsn
-	_ = durable_wal_lsn
-	return errors.new_literal(0, .unsupported, 'interface draft: not implemented')
-}
-
-// frame_payload_view returns a non-owning view of a currently pinned frame's payload.
-pub fn (bp &BufferPool) frame_payload_view(handle FrameHandle) ![]u8 {
-	_ = handle
-	return errors.new_literal(0, .unsupported, 'interface draft: not implemented')
-}
-
-// write_frame_payload stages an updated payload and monotonic LSN into a pinned frame.
-pub fn (mut bp BufferPool) write_frame_payload(handle FrameHandle, data []u8, lsn u64) ! {
-	_ = handle
-	_ = data
-	_ = lsn
-	return errors.new_literal(0, .unsupported, 'interface draft: not implemented')
-}
-
-// flush_page persists a dirty resident page to pager respecting durable_wal_lsn.
-pub fn (mut bp BufferPool) flush_page(mut pager Pager, id PageId, durable_wal_lsn u64) ! {
-	_ = pager
-	_ = id
-	_ = durable_wal_lsn
-	return errors.new_literal(0, .unsupported, 'interface draft: not implemented')
-}
-
-// flush_all persists all dirty resident pages to pager respecting durable_wal_lsn.
-pub fn (mut bp BufferPool) flush_all(mut pager Pager, durable_wal_lsn u64) ! {
-	_ = pager
-	_ = durable_wal_lsn
-	return errors.new_literal(0, .unsupported, 'interface draft: not implemented')
-}
-
-// min_dirty_lsn returns the minimum recovery LSN among currently dirty frames (0 if none).
-pub fn (bp &BufferPool) min_dirty_lsn() u64 {
-	return 0
-}
-
-// is_resident reports whether id is currently cached in bp.
-pub fn (bp &BufferPool) is_resident(id PageId) bool {
-	_ = id
-	return false
-}
-
-// stats returns descriptive BufferPool residency and hit/eviction counters.
-pub fn (bp &BufferPool) stats() BufferPoolStats {
-	return BufferPoolStats{
-		capacity: bp.cap
+	p.alloc_gens = []u64{}
+	if p.mem_buf.cap > 0 {
+		if p.cfg.zero_on_free {
+			memory.zeroize_bytes(mut p.mem_buf)
+		}
+		unsafe { p.mem_buf.free() }
 	}
-}
-
-// destroy zeroes and frees all pooled frame buffers idempotently under -gc none.
-pub fn (mut bp BufferPool) destroy() {
-	bp.initialized = false
-	bp.cap = 0
+	p.mem_buf = []u8{}
+	if p.scratch.cap > 0 {
+		memory.zeroize_bytes(mut p.scratch)
+		unsafe { p.scratch.free() }
+	}
+	p.scratch = []u8{}
+	p.file_len = 0
 }

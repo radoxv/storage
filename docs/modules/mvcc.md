@@ -118,6 +118,7 @@ pub fn (s &MvccStore) store_id() u64
 pub fn (s &MvccStore) current_ts() u64
 pub fn (s &MvccStore) active_pin_count() int
 pub fn (s &MvccStore) oldest_active_pin() ?u64
+pub fn (mut s MvccStore) advance_ts(min_ts u64) !
 pub fn (mut s MvccStore) restore_committed(key []u8, value []u8, commit_ts u64, deleted bool) !
 pub fn (mut s MvccStore) snapshot() !Snapshot
 pub fn (mut s MvccStore) close_snapshot(mut snap Snapshot) !
@@ -128,6 +129,8 @@ pub fn (mut s MvccStore) tx_get(mut tx MvccTx, key []u8) !MvccReadResult
 pub fn (mut s MvccStore) tx_scan(mut tx MvccTx, start_mode ScanBoundMode, start_key []u8, end_mode ScanBoundMode, end_key []u8, max_rows int) !ScanResult
 pub fn (mut s MvccStore) tx_put(mut tx MvccTx, key []u8, value []u8) !
 pub fn (mut s MvccStore) tx_delete(mut tx MvccTx, key []u8) !
+pub fn (mut s MvccStore) tx_write_baseline(tx &MvccTx, key []u8) ?u64
+pub fn (mut s MvccStore) tx_restore_staged(mut tx MvccTx, key []u8, value []u8, deleted bool, baseline_ts u64) !
 pub fn (mut s MvccStore) tx_clear_staged(mut tx MvccTx) !
 pub fn (mut s MvccStore) prepare_commit(mut tx MvccTx) !PreparedCommit
 pub fn (mut s MvccStore) publish_prepared(mut prep PreparedCommit) !u64

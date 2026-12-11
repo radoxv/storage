@@ -6,7 +6,6 @@
 module index
 
 import base.errors
-import base.resources
 import codec
 import storage.pages
 
@@ -172,22 +171,17 @@ pub fn (c BPlusTreeConfig) validate() ! {
 // Single owner; call destroy() idempotently under -gc none.
 pub struct RangeCursor {
 mut:
-	pager_id    u64
-	meta_id     pages.PageId
-	gen_snap    u64
-	initialized bool
-}
-
-// next reads the next entry from pager, returning (IndexEntry{}, false) strictly at clean end.
-// Propagates page corruption, I/O errors, cross-pager mismatch, and cursor invalidation explicitly.
-pub fn (mut c RangeCursor) next(mut pager pages.Pager) !(IndexEntry, bool) {
-	_ = pager
-	return errors.new_literal(0, .unsupported, 'interface draft: not implemented')
-}
-
-// destroy frees cursor resources idempotently under -gc none.
-pub fn (mut c RangeCursor) destroy() {
-	c.initialized = false
+	pager_id     u64
+	meta_id      pages.PageId
+	alt_meta_id  pages.PageId
+	gen_snap     u64
+	tree_height  u32
+	initialized  bool
+	end_bound    RangeBound
+	frames       []CursorFrame
+	leaf_entries []LeafEntry
+	leaf_pos     int
+	done         bool
 }
 
 // BPlusTree is a copy-on-write page-backed persistent ordered index over a storage.pages.Pager.
@@ -197,29 +191,13 @@ pub struct BPlusTree {
 mut:
 	pager_id    u64
 	meta_id     pages.PageId
+	alt_meta_id pages.PageId
 	cfg         BPlusTreeConfig
 	entry_count u64
 	tree_height u32
 	root_id     pages.PageId
 	generation  u64
 	initialized bool
-}
-
-// create_bplus_tree allocates a new meta page on pager and initializes an empty BPlusTree.
-pub fn create_bplus_tree(mut pager pages.Pager, cfg BPlusTreeConfig) !BPlusTree {
-	_ = pager
-	cfg.validate()!
-	return errors.new_literal(0, .unsupported, 'interface draft: not implemented')
-}
-
-// open_bplus_tree opens and validates an existing BPlusTree rooted at meta_page_id on pager.
-pub fn open_bplus_tree(mut pager pages.Pager, meta_page_id pages.PageId, cfg BPlusTreeConfig) !BPlusTree {
-	_ = pager
-	if !meta_page_id.is_valid() {
-		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid meta_page_id')
-	}
-	cfg.validate()!
-	return errors.new_literal(0, .unsupported, 'interface draft: not implemented')
 }
 
 // meta_page_id returns the PageId of this tree's persistent superblock/meta page.
@@ -247,48 +225,14 @@ pub fn (t &BPlusTree) root_page_id() pages.PageId {
 	return t.root_id
 }
 
-// insert adds a new unique key/value entry atomically (CoW), failing with err_duplicate_key if present.
-pub fn (mut t BPlusTree) insert(mut pager pages.Pager, key []u8, value []u8) ! {
-	_ = pager
-	_ = key
-	_ = value
-	return errors.new_literal(0, .unsupported, 'interface draft: not implemented')
-}
-
-// put inserts or updates key with value atomically via CoW path update.
-pub fn (mut t BPlusTree) put(mut pager pages.Pager, key []u8, value []u8) ! {
-	_ = pager
-	_ = key
-	_ = value
-	return errors.new_literal(0, .unsupported, 'interface draft: not implemented')
-}
-
-// remove deletes key if present via CoW path update, returning RemoveResult{ removed }.
-pub fn (mut t BPlusTree) remove(mut pager pages.Pager, key []u8) !RemoveResult {
-	_ = pager
-	_ = key
-	return errors.new_literal(0, .unsupported, 'interface draft: not implemented')
-}
-
-// get looks up key from persisted pages, surfacing corruption explicitly as err_corrupt_index.
-pub fn (mut t BPlusTree) get(mut pager pages.Pager, key []u8) !LookupResult {
-	_ = pager
-	_ = key
-	return errors.new_literal(0, .unsupported, 'interface draft: not implemented')
-}
-
-// range opens a lazy fallible RangeCursor over [start, end) pinned to the current generation.
-pub fn (mut t BPlusTree) range(mut pager pages.Pager, start RangeBound, end RangeBound) !RangeCursor {
-	_ = pager
-	_ = start
-	_ = end
-	return errors.new_literal(0, .unsupported, 'interface draft: not implemented')
-}
-
 // destroy releases in-memory tree metadata idempotently under -gc none.
 pub fn (mut t BPlusTree) destroy() {
 	t.initialized = false
+	t.alt_meta_id = pages.PageId{}
 	t.entry_count = 0
+	t.tree_height = 0
+	t.root_id = pages.PageId{}
+	t.generation = 0
 }
 
 // TableRef describes one immutable sorted table referenced by a ManifestVersion.
@@ -347,33 +291,20 @@ pub fn (c ManifestConfig) validate() ! {
 // Manifest coordinates atomic version switching (strictly cur_version + 1) with table-reference checks.
 pub struct Manifest {
 mut:
-	cfg         ManifestConfig
-	cur_version u64
-	cur_tables  int
-	closed      bool
-	initialized bool
-}
-
-// open_manifest_file opens or creates a file-backed Manifest at path.
-pub fn open_manifest_file(path string, cfg ManifestConfig) !Manifest {
-	cfg.validate()!
-	if path == '' || cfg.durability == .memory_only {
-		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid file manifest config')
-	}
-	return errors.new_literal(0, .unsupported, 'interface draft: not implemented')
-}
-
-// open_manifest_memory creates an in-memory Manifest.
-pub fn open_manifest_memory(cfg ManifestConfig) !Manifest {
-	cfg.validate()!
-	return errors.new_literal(0, .unsupported, 'interface draft: not implemented')
-}
-
-// open_manifest_memory_from_bytes opens and validates a Manifest from raw SMNF bytes.
-pub fn open_manifest_memory_from_bytes(raw []u8, cfg ManifestConfig) !Manifest {
-	_ = raw
-	cfg.validate()!
-	return errors.new_literal(0, .unsupported, 'interface draft: not implemented')
+	cfg                        ManifestConfig
+	cur_version                u64
+	cur_tables                 int
+	closed                     bool
+	initialized                bool
+	is_file                    bool
+	file_path                  string
+	cur_ver                    ManifestVersion
+	raw_bytes                  []u8
+	fault_active               bool
+	fault                      pages.FaultSpec
+	write_ops                  u64
+	sync_ops                   u64
+	last_publish_indeterminate bool
 }
 
 // current_version returns the latest committed manifest version number (0 if empty).
@@ -386,43 +317,18 @@ pub fn (m &Manifest) table_count() int {
 	return m.cur_tables
 }
 
-// current returns an owned deep copy of the latest committed ManifestVersion (call destroy()).
-pub fn (m &Manifest) current() !ManifestVersion {
-	return errors.new_literal(0, .unsupported, 'interface draft: not implemented')
-}
-
-// copy_raw_bytes_into copies the serialized SMNF manifest bytes into dst.
-pub fn (m &Manifest) copy_raw_bytes_into(mut dst []u8) !int {
-	_ = dst
-	return errors.new_literal(0, .unsupported, 'interface draft: not implemented')
-}
-
-// set_fault installs a deterministic fault specification on m (e.g. crash before atomic rename).
-pub fn (mut m Manifest) set_fault(spec pages.FaultSpec) ! {
-	spec.validate()!
-	return errors.new_literal(0, .unsupported, 'interface draft: not implemented')
-}
-
 // clear_fault removes any active fault specification on m.
-pub fn (mut m Manifest) clear_fault() {}
-
-// publish atomically switches to ver after verifying ver.version == cur_version + 1,
-// unique table IDs < next_table_id, min_key <= max_key, and every table_id in valid_table_ids.
-pub fn (mut m Manifest) publish(ver &ManifestVersion, valid_table_ids []u64) ! {
-	_ = ver
-	_ = valid_table_ids
-	return errors.new_literal(0, .unsupported, 'interface draft: not implemented')
+pub fn (mut m Manifest) clear_fault() {
+	m.fault_active = false
+	m.fault = pages.FaultSpec{}
 }
 
 // close marks the Manifest closed idempotently.
 pub fn (mut m Manifest) close() ! {
+	if !m.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'manifest is uninitialized')
+	}
 	m.closed = true
-}
-
-// destroy releases owned manifest memory idempotently under -gc none.
-pub fn (mut m Manifest) destroy() {
-	m.closed = true
-	m.initialized = false
 }
 
 // LsmConfig configures a budgeted LsmTree with explicit memtable, level, and snapshot ceilings.
@@ -481,102 +387,109 @@ pub:
 // persistence, tombstones, pinned snapshots, and budgeted compaction.
 pub struct LsmTree {
 mut:
-	cfg         LsmConfig
-	closed      bool
-	initialized bool
-}
-
-// open_lsm_dir opens or creates a directory-backed LsmTree persisting runs as LSST files
-// coordinated via an atomic SMNF Manifest inside dir_path.
-pub fn open_lsm_dir(dir_path string, cfg LsmConfig) !LsmTree {
-	cfg.validate()!
-	if dir_path == '' || cfg.durability == .memory_only {
-		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid directory lsm config')
-	}
-	return errors.new_literal(0, .unsupported, 'interface draft: not implemented')
-}
-
-// open_lsm_memory creates an in-memory LsmTree supporting fault injection and budgeted compaction.
-pub fn open_lsm_memory(cfg LsmConfig) !LsmTree {
-	cfg.validate()!
-	return errors.new_literal(0, .unsupported, 'interface draft: not implemented')
-}
-
-// set_fault installs a deterministic fault specification on l.
-pub fn (mut l LsmTree) set_fault(spec pages.FaultSpec) ! {
-	spec.validate()!
-	return errors.new_literal(0, .unsupported, 'interface draft: not implemented')
+	cfg           LsmConfig
+	closed        bool
+	fenced        bool
+	initialized   bool
+	tree_id       u64
+	is_dir        bool
+	dir_path      string
+	dir_lock      DirLock
+	manifest      Manifest
+	next_seq      u64
+	next_table_id u64
+	next_snap_id  u64
+	memtable      []LsmEntry
+	mem_bytes     u64
+	runs          []LsmRun
+	snapshots     []LsmSnapshotState
+	fault_active  bool
+	fault         pages.FaultSpec
+	write_ops     u64
+	sync_ops      u64
 }
 
 // clear_fault clears any active fault specification on l.
-pub fn (mut l LsmTree) clear_fault() {}
-
-// put writes key -> value at a new monotonic sequence number.
-pub fn (mut l LsmTree) put(key []u8, value []u8) ! {
-	_ = key
-	_ = value
-	return errors.new_literal(0, .unsupported, 'interface draft: not implemented')
-}
-
-// delete writes an explicit tombstone for key at a new monotonic sequence number.
-pub fn (mut l LsmTree) delete(key []u8) ! {
-	_ = key
-	return errors.new_literal(0, .unsupported, 'interface draft: not implemented')
-}
-
-// get reads the latest visible state of key across memtable and flushed runs.
-pub fn (mut l LsmTree) get(key []u8) !LookupResult {
-	_ = key
-	return errors.new_literal(0, .unsupported, 'interface draft: not implemented')
-}
-
-// flush_memtable freezes the active memtable into a sorted CRC32C-verified immutable run
-// and publishes the updated Manifest version (forcing run durability before Manifest switch).
-pub fn (mut l LsmTree) flush_memtable() !u64 {
-	return errors.new_literal(0, .unsupported, 'interface draft: not implemented')
-}
-
-// snapshot pins the current sequence watermark against compaction reclamation.
-pub fn (mut l LsmTree) snapshot() !LsmSnapshot {
-	return errors.new_literal(0, .unsupported, 'interface draft: not implemented')
-}
-
-// release_snapshot unpins snap idempotently, rejecting cross-tree snapshots.
-pub fn (mut l LsmTree) release_snapshot(mut snap LsmSnapshot) ! {
-	_ = snap
-	return errors.new_literal(0, .unsupported, 'interface draft: not implemented')
-}
-
-// get_at reads key as of the pinned snapshot snap.
-pub fn (mut l LsmTree) get_at(snap LsmSnapshot, key []u8) !LookupResult {
-	_ = snap
-	_ = key
-	return errors.new_literal(0, .unsupported, 'interface draft: not implemented')
-}
-
-// compact merges runs within budget while preserving tombstones needed by active snapshots or deeper levels.
-pub fn (mut l LsmTree) compact(budget resources.Limit) !CompactionReport {
-	_ = budget
-	return errors.new_literal(0, .unsupported, 'interface draft: not implemented')
+pub fn (mut l LsmTree) clear_fault() {
+	l.fault_active = false
+	l.fault = pages.FaultSpec{}
+	if l.is_dir && l.manifest.initialized {
+		l.manifest.clear_fault()
+	}
 }
 
 // run_count returns the number of immutable sorted runs currently retained.
 pub fn (l &LsmTree) run_count() int {
-	return 0
+	if !l.initialized {
+		return 0
+	}
+	return l.runs.len
 }
 
 // active_snapshots returns the number of currently pinned snapshots.
 pub fn (l &LsmTree) active_snapshots() int {
+	if !l.initialized {
+		return 0
+	}
+	return l.snapshots.len
+}
+
+fn compare_bytes_lex(a []u8, b []u8) int {
+	min_len := if a.len < b.len { a.len } else { b.len }
+	for i in 0 .. min_len {
+		if a[i] < b[i] {
+			return -1
+		}
+		if a[i] > b[i] {
+			return 1
+		}
+	}
+	if a.len < b.len {
+		return -1
+	}
+	if a.len > b.len {
+		return 1
+	}
 	return 0
 }
 
-// close flushes/closes backing manifest/run descriptors idempotently.
-pub fn (mut l LsmTree) close() ! {
-	l.closed = true
+fn clone_bytes(src []u8) []u8 {
+	if src.len == 0 {
+		return []u8{}
+	}
+	mut out := []u8{len: src.len, cap: src.len}
+	for i in 0 .. src.len {
+		out[i] = src[i]
+	}
+	return out
 }
 
-// destroy frees all memtable, run, manifest, and snapshot storage idempotently under -gc none.
-pub fn (mut l LsmTree) destroy() {
-	l.closed = true
-	l.initialized = false
+fn index_codec_limits(max_frame u64) codec.Limits {
+	return codec.Limits{
+		max_frame_bytes:   max_frame
+		max_nesting_depth: 8
+		max_elements:      1_000_000
+		max_string_bytes:  max_frame
+	}
+}
+
+fn read_u16_le_at(buf []u8, pos int) !u16 {
+	if pos < 0 || buf.len - pos < 2 {
+		return errors.new_literal(err_corrupt_index, .corrupt, 'unexpected eof reading u16')
+	}
+	return u16(buf[pos]) | (u16(buf[pos + 1]) << 8)
+}
+
+fn read_u32_le_at(buf []u8, pos int) !u32 {
+	if pos < 0 || buf.len - pos < 4 {
+		return errors.new_literal(err_corrupt_index, .corrupt, 'unexpected eof reading u32')
+	}
+	return u32(buf[pos]) | (u32(buf[pos + 1]) << 8) | (u32(buf[pos + 2]) << 16) | (u32(buf[pos + 3]) << 24)
+}
+
+fn read_u64_le_at(buf []u8, pos int) !u64 {
+	if pos < 0 || buf.len - pos < 8 {
+		return errors.new_literal(err_corrupt_index, .corrupt, 'unexpected eof reading u64')
+	}
+	return u64(buf[pos]) | (u64(buf[pos + 1]) << 8) | (u64(buf[pos + 2]) << 16) | (u64(buf[pos + 3]) << 24) | (u64(buf[pos + 4]) << 32) | (u64(buf[pos + 5]) << 40) | (u64(buf[pos + 6]) << 48) | (u64(buf[pos + 7]) << 56)
 }

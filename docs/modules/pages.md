@@ -137,6 +137,7 @@ pub fn (p &Pager) id() u64
 pub fn (p &Pager) page_size() int
 pub fn (p &Pager) durability() DurabilityMode
 pub fn (p &Pager) page_count() u64
+pub fn (p &Pager) alloc_gen(id PageId) u64
 pub fn (p &Pager) raw_size_bytes() u64
 pub fn (p &Pager) stats() PagerStats
 pub fn (p &Pager) copy_raw_bytes_into(mut dst []u8) !int
@@ -171,6 +172,7 @@ pub fn (bp &BufferPool) frame_payload_view(handle FrameHandle) ![]u8
 pub fn (mut bp BufferPool) write_frame_payload(handle FrameHandle, data []u8, lsn u64) !
 pub fn (mut bp BufferPool) flush_page(mut pager Pager, id PageId, durable_wal_lsn u64) !
 pub fn (mut bp BufferPool) flush_all(mut pager Pager, durable_wal_lsn u64) !
+pub fn (mut bp BufferPool) invalidate(id PageId) !
 pub fn (bp &BufferPool) min_dirty_lsn() u64
 pub fn (bp &BufferPool) is_resident(id PageId) bool
 pub fn (bp &BufferPool) stats() BufferPoolStats

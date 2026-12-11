@@ -1,0 +1,759 @@
+module journal
+
+import base.context as bctx
+import base.errors
+import codec
+import os
+import storage.pages
+import tasks.byteio
+
+fn assert_err(err IError, expected_code int, expected_cat errors.Code) {
+	assert errors.code_of(err) == expected_code
+	assert errors.category_of(err) == expected_cat
+	errors.destroy_error(err)
+}
+
+fn mem_cfg(recovery RecoveryMode, cs codec.ChecksumPolicy, max_rec u64, max_tot u64) JournalConfig {
+	return JournalConfig{
+		durability:       .memory_only
+		checksum:         cs
+		recovery:         recovery
+		max_record_bytes: max_rec
+		max_total_bytes:  max_tot
+	}
+}
+
+fn bytes_from_str(s string) []u8 {
+	mut out := []u8{len: s.len, cap: s.len}
+	for i in 0 .. s.len {
+		out[i] = s[i]
+	}
+	return out
+}
+
+struct ExportSink {
+mut:
+	buf         []u8
+	write_calls int
+}
+
+fn export_write_cb(user_data voidptr, chunk []u8) !int {
+	mut sink := unsafe { &ExportSink(user_data) }
+	sink.write_calls++
+	old_len := sink.buf.len
+	new_len := old_len + chunk.len
+	if new_len > sink.buf.cap {
+		mut new_cap := if sink.buf.cap == 0 { 256 } else { sink.buf.cap * 2 }
+		for new_cap < new_len {
+			new_cap *= 2
+		}
+		mut next := []u8{len: new_len, cap: new_cap}
+		for i in 0 .. old_len {
+			next[i] = sink.buf[i]
+		}
+		if sink.buf.cap > 0 {
+			unsafe { sink.buf.free() }
+		}
+		sink.buf = next
+	} else {
+		sink.buf = unsafe { sink.buf[..new_len] }
+	}
+	for i in 0 .. chunk.len {
+		sink.buf[old_len + i] = chunk[i]
+	}
+	return chunk.len
+}
+
+fn test_config_and_zero_value_rejection() {
+	bad_cfg := JournalConfig{
+		durability:       .unset
+		checksum:         .crc32c
+		recovery:         .strict_fail
+		max_record_bytes: 256
+		max_total_bytes:  4096
+	}
+	if mut j := open_memory(bad_cfg) {
+		j.destroy()
+		assert false
+	} else {
+		assert_err(err, err_invalid_config, .invalid_input)
+	}
+
+	small_tot := JournalConfig{
+		durability:       .memory_only
+		checksum:         .crc32c
+		recovery:         .strict_fail
+		max_record_bytes: 128
+		max_total_bytes:  100
+	}
+	if mut j := open_memory(small_tot) {
+		j.destroy()
+		assert false
+	} else {
+		assert_err(err, err_invalid_config, .invalid_input)
+	}
+
+	if mut j := open_file('', mem_cfg(.strict_fail, .crc32c, 256, 4096)) {
+		j.destroy()
+		assert false
+	} else {
+		assert_err(err, err_invalid_config, .invalid_input)
+	}
+
+	mut zj := Journal{}
+	defer {
+		zj.destroy()
+	}
+	ev := bytes_from_str('x')
+	defer {
+		unsafe { ev.free() }
+	}
+	if _ := zj.append(ev) {
+		assert false
+	} else {
+		assert_err(err, err_uninitialized, .invalid_input)
+	}
+
+	mut zr := Record{}
+	defer {
+		zr.destroy()
+	}
+	assert zr.payload_view().len == 0
+
+	mut zs := Snapshot{}
+	defer {
+		zs.destroy()
+	}
+	assert zs.payload_view().len == 0
+
+	mut zc := ReplayCursor{}
+	defer {
+		zc.destroy()
+	}
+	mut zbp := pages.BufferPool{}
+	zbp.destroy()
+	mut ctx := bctx.background()
+	if _, _ := zc.next(&ctx, mut zj) {
+		assert false
+	} else {
+		assert_err(err, err_uninitialized, .invalid_input)
+	}
+}
+
+fn test_append_read_limits_and_closed_semantics() ! {
+	cfg := mem_cfg(.strict_fail, .crc32c, 64, 256)
+	mut j := open_memory(cfg)!
+	defer {
+		j.destroy()
+	}
+	assert j.id() > 0
+	assert j.first_seq() == 0
+	assert j.last_seq() == 0
+	assert j.next_seq() == 1
+	assert j.size_bytes() == u64(journal_file_header_bytes)
+
+	ev1 := bytes_from_str('alpha')
+	defer {
+		unsafe { ev1.free() }
+	}
+	ev2 := bytes_from_str('beta')
+	defer {
+		unsafe { ev2.free() }
+	}
+	m1 := j.append(ev1)!
+	m2 := j.append(ev2)!
+	assert m1.seq == 1
+	assert m1.offset == u64(journal_file_header_bytes)
+	assert m2.seq == 2
+	assert m2.offset == m1.offset + u64(m1.total_bytes)
+	assert j.first_seq() == 1
+	assert j.last_seq() == 2
+	assert j.next_seq() == 3
+
+	mut r1 := j.read_seq(1)!
+	defer {
+		r1.destroy()
+	}
+	assert r1.seq() == 1
+	assert r1.kind() == .event
+	assert pages.equal_bytes(r1.payload_view(), ev1)
+
+	mut r2 := j.read_at(m2.offset)!
+	defer {
+		r2.destroy()
+	}
+	assert r2.seq() == 2
+	assert pages.equal_bytes(r2.payload_view(), ev2)
+
+	// Out-of-bounds seq/offset.
+	if mut bad := j.read_seq(99) {
+		bad.destroy()
+		assert false
+	} else {
+		assert_err(err, err_out_of_bounds, .invalid_input)
+	}
+
+	// Exceeding max_record_bytes fails atomically.
+	mut big := []u8{len: 65, cap: 65}
+	defer {
+		unsafe { big.free() }
+	}
+	if _ := j.append(big) {
+		assert false
+	} else {
+		assert_err(err, err_limit_exceeded, .limit_exceeded)
+	}
+	assert j.last_seq() == 2
+
+	// Exceeding max_total_bytes fails atomically.
+	mut fill := []u8{len: 64, cap: 64}
+	defer {
+		unsafe { fill.free() }
+	}
+	_ = j.append(fill)!
+	if _ := j.append(fill) {
+		assert false
+	} else {
+		assert_err(err, err_limit_exceeded, .limit_exceeded)
+	}
+	assert j.last_seq() == 3
+
+	// Close makes operations fail with err_closed; repeated close/destroy are idempotent.
+	j.close()!
+	j.close()!
+	if _ := j.append(ev1) {
+		assert false
+	} else {
+		assert_err(err, err_closed, .closed)
+	}
+	j.destroy()
+	j.destroy()
+}
+
+fn test_file_backed_buffered_vs_sync_and_reopen() ! {
+	jpath := '.build/test_journal_sync.jrnl'
+	if os.exists(jpath) {
+		os.rm(jpath) or { errors.destroy_error(err) }
+	}
+	defer {
+		if os.exists(jpath) {
+			os.rm(jpath) or { errors.destroy_error(err) }
+		}
+	}
+
+	cfg := JournalConfig{
+		durability:       .buffered_write
+		checksum:         .crc32c
+		recovery:         .strict_fail
+		max_record_bytes: 1024
+		max_total_bytes:  65536
+	}
+	mut j := open_file(jpath, cfg)!
+	ev1 := bytes_from_str('one')
+	defer {
+		unsafe { ev1.free() }
+	}
+	ev2 := bytes_from_str('two')
+	defer {
+		unsafe { ev2.free() }
+	}
+	m1 := j.append(ev1)!
+	m2 := j.append(ev2)!
+	assert !m1.synced
+	assert !m2.synced
+	assert j.synced_seq() == 0
+
+	j.sync()!
+	assert j.synced_seq() == 2
+	jid := j.id()
+	j.close()!
+	j.destroy()
+
+	mut j2 := open_file(jpath, cfg)!
+	defer {
+		j2.destroy()
+	}
+	assert j2.id() == jid
+	assert j2.last_seq() == 2
+	assert j2.next_seq() == 3
+	mut r2 := j2.read_seq(2)!
+	defer {
+		r2.destroy()
+	}
+	assert pages.equal_bytes(r2.payload_view(), ev2)
+}
+
+fn test_torn_tail_mid_log_interior_len_and_zero_sector() ! {
+	cfg_strict := mem_cfg(.strict_fail, .crc32c, 256, 4096)
+	cfg_trunc := mem_cfg(.truncate_corrupt_tail, .crc32c, 256, 4096)
+
+	mut j := open_memory(cfg_strict)!
+	defer {
+		j.destroy()
+	}
+	ev1 := bytes_from_str('ev1')
+	defer {
+		unsafe { ev1.free() }
+	}
+	ev2 := bytes_from_str('ev2')
+	defer {
+		unsafe { ev2.free() }
+	}
+	ev3 := bytes_from_str('ev3')
+	defer {
+		unsafe { ev3.free() }
+	}
+	m1 := j.append(ev1)!
+	m2 := j.append(ev2)!
+	_ = j.append(ev3)!
+
+	raw_len := int(j.size_bytes())
+	mut raw := []u8{len: raw_len, cap: raw_len}
+	defer {
+		unsafe { raw.free() }
+	}
+	_ = j.copy_raw_bytes_into(mut raw)!
+
+	// 1. Torn tail at EOF: strict fails, truncate recovers [ev1, ev2].
+	torn_end := int(m2.offset + u64(m2.total_bytes)) + 16
+	if mut js := open_memory_from_bytes(raw[..torn_end], cfg_strict) {
+		js.destroy()
+		assert false
+	} else {
+		assert_err(err, err_corrupt_record, .corrupt)
+	}
+	mut jt := open_memory_from_bytes(raw[..torn_end], cfg_trunc)!
+	defer {
+		jt.destroy()
+	}
+	rep := jt.recovery_report()
+	assert rep.had_corrupt_tail
+	assert rep.truncated_tail_bytes == 16
+	assert rep.valid_records == 2
+	assert jt.last_seq() == 2
+
+	// 2. Mid-log bit flip in ev2 fails under BOTH strict and truncate.
+	mut mid_bad := clone_bytes(raw)
+	defer {
+		unsafe { mid_bad.free() }
+	}
+	mid_bad[int(m2.offset) + record_header_bytes] ^= 0x80
+	if mut jb := open_memory_from_bytes(mid_bad, cfg_trunc) {
+		jb.destroy()
+		assert false
+	} else {
+		assert_err(err, err_corrupt_record, .corrupt)
+	}
+
+	// 3. Corrupt interior payload_len in ev1 past EOF MUST fail even under truncate_corrupt_tail.
+	mut len_bad := clone_bytes(raw)
+	defer {
+		unsafe { len_bad.free() }
+	}
+	write_u32_le_at(mut len_bad, int(m1.offset) + 24, u32(9999))
+	if mut jl := open_memory_from_bytes(len_bad, cfg_trunc) {
+		jl.destroy()
+		assert false
+	} else {
+		assert_err(err, err_corrupt_record, .corrupt)
+	}
+
+	// 4. Zero-filled tail sector fails under strict_fail.
+	mut ztail := []u8{len: raw_len + 64, cap: raw_len + 64}
+	defer {
+		unsafe { ztail.free() }
+	}
+	for i in 0 .. raw_len {
+		ztail[i] = raw[i]
+	}
+	if mut jz := open_memory_from_bytes(ztail, cfg_strict) {
+		jz.destroy()
+		assert false
+	} else {
+		assert_err(err, err_corrupt_record, .corrupt)
+	}
+}
+
+fn test_snapshot_compaction_replay_and_export() ! {
+	jpath := '.build/test_journal_compact.jrnl'
+	if os.exists(jpath) {
+		os.rm(jpath) or { errors.destroy_error(err) }
+	}
+	defer {
+		if os.exists(jpath) {
+			os.rm(jpath) or { errors.destroy_error(err) }
+		}
+	}
+	cfg := JournalConfig{
+		durability:       .fsync_data
+		checksum:         .crc32c
+		recovery:         .strict_fail
+		max_record_bytes: 512
+		max_total_bytes:  8192
+	}
+	mut j := open_file(jpath, cfg)!
+	defer {
+		j.destroy()
+	}
+	e1 := bytes_from_str('ev1')
+	defer {
+		unsafe { e1.free() }
+	}
+	e2 := bytes_from_str('ev2')
+	defer {
+		unsafe { e2.free() }
+	}
+	e3 := bytes_from_str('ev3')
+	defer {
+		unsafe { e3.free() }
+	}
+	e4 := bytes_from_str('ev4')
+	defer {
+		unsafe { e4.free() }
+	}
+	_ = j.append(e1)!
+	_ = j.append(e2)!
+	st2 := bytes_from_str('state-at-2')
+	defer {
+		unsafe { st2.free() }
+	}
+	mut snap := j.snapshot(st2)!
+	defer {
+		snap.destroy()
+	}
+	assert snap.at_seq() == 2
+	j.verify_snapshot(&snap)!
+
+	_ = j.append(e3)!
+	_ = j.append(e4)!
+
+	// Compaction past snapshot fails closed.
+	if _ := j.compact_before(4) {
+		assert false
+	} else {
+		assert_err(err, err_snapshot_misaligned, .conflict)
+	}
+
+	// Open a ReplayCursor before compaction, then compact -> stale cursor fails closed.
+	mut stale_cur := j.replay_from(1)!
+	defer {
+		stale_cur.destroy()
+	}
+	reclaimed := j.compact_before(3)!
+	assert reclaimed > 0
+	assert j.first_seq() == 3
+	assert j.last_seq() == 4
+	assert j.next_seq() == 5
+
+	mut ctx := bctx.background()
+	if mut sr, _ := stale_cur.next(&ctx, mut j) {
+		sr.destroy()
+		assert false
+	} else {
+		assert_err(err, err_out_of_bounds, .invalid_input)
+	}
+
+	// Export to WriterRef and verify cancelation.
+	mut sink := ExportSink{}
+	defer {
+		if sink.buf.cap > 0 {
+			unsafe { sink.buf.free() }
+		}
+	}
+	wref := byteio.new_writer_ref(export_write_cb, voidptr(&sink))!
+	exported := j.export_to(&ctx, wref)!
+	assert exported == j.size_bytes()
+	assert u64(sink.buf.len) == exported
+
+	mut cctx, mut cancel_fn := bctx.with_cancel(mut ctx, bctx.ContextOptions{
+		max_callbacks: 4
+		max_children:  4
+	})!
+	defer {
+		cctx.destroy()
+		cancel_fn.close()
+	}
+	cancel_fn.cancel()
+	if _ := j.export_to(&cctx, wref) {
+		assert false
+	} else {
+		assert_err(err, err_canceled, .canceled)
+	}
+
+	// Reopen compacted file and verify snapshot, suffix, and next_seq continuity.
+	j.close()!
+	mut j2 := open_file(jpath, cfg)!
+	defer {
+		j2.destroy()
+	}
+	mut ls := j2.latest_snapshot()!
+	defer {
+		ls.destroy()
+	}
+	assert ls.at_seq() == 2
+	assert pages.equal_bytes(ls.payload_view(), st2)
+	assert j2.first_seq() == 3
+	assert j2.next_seq() == 5
+
+	e5 := bytes_from_str('ev5')
+	defer {
+		unsafe { e5.free() }
+	}
+	m5 := j2.append(e5)!
+	assert m5.seq == 5
+	assert j2.next_seq() == 6
+
+	mut cur := j2.replay_from(3)!
+	defer {
+		cur.destroy()
+	}
+	mut seqs := []u64{cap: 3}
+	defer {
+		unsafe { seqs.free() }
+	}
+	for {
+		mut rec, ok := cur.next(&ctx, mut j2)!
+		if !ok {
+			break
+		}
+		seqs << rec.seq()
+		rec.destroy()
+	}
+	assert seqs.len == 3
+	assert seqs[0] == 3 && seqs[1] == 4 && seqs[2] == 5
+}
+
+fn test_none_checksum_interior_length_overrun_does_not_truncate() ! {
+	jpath := '.build/test_journal_none_cs_overrun.jrnl'
+	if os.exists(jpath) {
+		os.rm(jpath) or { errors.destroy_error(err) }
+	}
+	defer {
+		if os.exists(jpath) {
+			os.rm(jpath) or { errors.destroy_error(err) }
+		}
+	}
+	cfg := JournalConfig{
+		durability:       .fsync_data
+		checksum:         .none_checksum
+		recovery:         .truncate_corrupt_tail
+		max_record_bytes: 256
+		max_total_bytes:  4096
+	}
+	mut j := open_file(jpath, cfg)!
+	e1 := bytes_from_str('r1')
+	defer {
+		unsafe { e1.free() }
+	}
+	e2 := bytes_from_str('r2')
+	defer {
+		unsafe { e2.free() }
+	}
+	e3 := bytes_from_str('r3')
+	defer {
+		unsafe { e3.free() }
+	}
+	m1 := j.append(e1)!
+	_ = j.append(e2)!
+	_ = j.append(e3)!
+
+	raw_len := int(j.size_bytes())
+	mut raw := []u8{len: raw_len, cap: raw_len}
+	defer {
+		unsafe { raw.free() }
+	}
+	_ = j.copy_raw_bytes_into(mut raw)!
+	j.close()!
+	j.destroy()
+
+	// Corrupt record 1's payload_len to 200 (<= max_record_bytes, > remaining bytes).
+	write_u32_le_at(mut raw, int(m1.offset) + 24, u32(200))
+	mut f := os.open_file(jpath, 'wb')!
+	f.write(raw)!
+	f.close()
+
+	if mut j2 := open_file(jpath, cfg) {
+		j2.destroy()
+		assert false
+	} else {
+		assert_err(err, err_corrupt_record, .corrupt)
+	}
+
+	after := os.read_bytes(jpath)!
+	defer {
+		unsafe { after.free() }
+	}
+	assert after.len == raw.len
+	assert pages.equal_bytes(after, raw)
+}
+
+fn test_failed_sync_during_append_fences_journal() ! {
+	jpath := '.build/test_journal_sync_fence.jrnl'
+	if os.exists(jpath) {
+		os.rm(jpath) or { errors.destroy_error(err) }
+	}
+	defer {
+		if os.exists(jpath) {
+			os.rm(jpath) or { errors.destroy_error(err) }
+		}
+	}
+	cfg := JournalConfig{
+		durability:       .fsync_data
+		checksum:         .crc32c
+		recovery:         .strict_fail
+		max_record_bytes: 256
+		max_total_bytes:  4096
+	}
+	mut j := open_file(jpath, cfg)!
+	defer {
+		j.destroy()
+	}
+	e1 := bytes_from_str('ok1')
+	defer {
+		unsafe { e1.free() }
+	}
+	e2 := bytes_from_str('fail-sync')
+	defer {
+		unsafe { e2.free() }
+	}
+	e3 := bytes_from_str('retry-must-fail')
+	defer {
+		unsafe { e3.free() }
+	}
+	_ = j.append(e1)!
+	// Verify relative fault counter: after_ops: 2 fires on 2nd sync after set_fault,
+	// even though 1 sync already occurred before set_fault.
+	j.set_fault(pages.FaultSpec{
+		kind:      .io_sync_error
+		lifetime:  .one_shot
+		after_ops: 1
+	})!
+	if _ := j.append(e2) {
+		assert false
+	} else {
+		assert_err(err, err_io_failed, .unavailable)
+	}
+	// Journal must now be fenced; shorter retry must fail with err_io_failed.
+	if _ := j.append(e3) {
+		assert false
+	} else {
+		assert_err(err, err_io_failed, .unavailable)
+	}
+	if _ := j.snapshot(e1) {
+		assert false
+	} else {
+		assert_err(err, err_io_failed, .unavailable)
+	}
+	if _ := j.sync() {
+		assert false
+	} else {
+		assert_err(err, err_io_failed, .unavailable)
+	}
+	assert j.last_seq() == 1
+	mut r1 := j.read_seq(1)!
+	defer {
+		r1.destroy()
+	}
+	assert pages.equal_bytes(r1.payload_view(), e1)
+	j.close()!
+}
+
+fn test_failed_compact_before_preserves_live_fd_and_removes_tmp() ! {
+	jpath := '.build/test_journal_compact_fault.jrnl'
+	tmp_path := jpath + '.tmp'
+	defer {
+		unsafe { tmp_path.free() }
+	}
+	if os.exists(jpath) {
+		os.rm(jpath) or { errors.destroy_error(err) }
+	}
+	if os.exists(tmp_path) {
+		os.rm(tmp_path) or { errors.destroy_error(err) }
+	}
+	defer {
+		if os.exists(jpath) {
+			os.rm(jpath) or { errors.destroy_error(err) }
+		}
+		if os.exists(tmp_path) {
+			os.rm(tmp_path) or { errors.destroy_error(err) }
+		}
+	}
+	cfg := JournalConfig{
+		durability:       .fsync_data
+		checksum:         .crc32c
+		recovery:         .strict_fail
+		max_record_bytes: 512
+		max_total_bytes:  8192
+	}
+	mut j := open_file(jpath, cfg)!
+	defer {
+		j.destroy()
+	}
+	e1 := bytes_from_str('ev1')
+	defer {
+		unsafe { e1.free() }
+	}
+	e2 := bytes_from_str('ev2')
+	defer {
+		unsafe { e2.free() }
+	}
+	e3 := bytes_from_str('ev3')
+	defer {
+		unsafe { e3.free() }
+	}
+	e4 := bytes_from_str('ev4')
+	defer {
+		unsafe { e4.free() }
+	}
+	_ = j.append(e1)!
+	_ = j.append(e2)!
+	st2 := bytes_from_str('snap2')
+	defer {
+		unsafe { st2.free() }
+	}
+	mut snap := j.snapshot(st2)!
+	snap.destroy()
+	_ = j.append(e3)!
+
+	j.set_fault(pages.FaultSpec{
+		kind:      .io_write_error
+		lifetime:  .one_shot
+		after_ops: 1
+	})!
+	if _ := j.compact_before(3) {
+		assert false
+	} else {
+		assert_err(err, err_io_failed, .unavailable)
+	}
+	assert !os.exists(tmp_path)
+
+	mut r1 := j.read_seq(1)!
+	defer {
+		r1.destroy()
+	}
+	assert pages.equal_bytes(r1.payload_view(), e1)
+	mut r3 := j.read_seq(3)!
+	defer {
+		r3.destroy()
+	}
+	assert pages.equal_bytes(r3.payload_view(), e3)
+
+	m4 := j.append(e4)!
+	assert m4.seq == 4
+}
+
+fn test_journal_id_entropy_non_trivial() ! {
+	cfg := mem_cfg(.strict_fail, .crc32c, 256, 4096)
+	mut j1 := open_memory(cfg)!
+	defer {
+		j1.destroy()
+	}
+	mut j2 := open_memory(cfg)!
+	defer {
+		j2.destroy()
+	}
+	assert j1.id() != 0
+	assert j2.id() != 0
+	assert j1.id() != j2.id()
+	assert j1.id() != 1
+}

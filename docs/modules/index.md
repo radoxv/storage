@@ -110,6 +110,7 @@ pub fn (mut t BPlusTree) put(mut pager pages.Pager, key []u8, value []u8) !
 pub fn (mut t BPlusTree) remove(mut pager pages.Pager, key []u8) !RemoveResult
 pub fn (mut t BPlusTree) get(mut pager pages.Pager, key []u8) !LookupResult
 pub fn (mut t BPlusTree) range(mut pager pages.Pager, start RangeBound, end RangeBound) !RangeCursor
+pub fn (mut t BPlusTree) destroy_pages(mut pager pages.Pager) !
 pub fn (mut t BPlusTree) destroy()
 
 pub struct TableRef { ... }

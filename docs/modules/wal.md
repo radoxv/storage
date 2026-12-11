@@ -126,6 +126,8 @@ pub fn open_file(path string, expected_wal_id u64, cfg WalConfig) !Wal
 pub fn open_memory(cfg WalConfig) !Wal
 pub fn open_memory_from_bytes(raw []u8, expected_wal_id u64, cfg WalConfig) !Wal
 pub fn (w &Wal) id() u64
+pub fn (w &Wal) instance_id() u64
+pub fn (w &Wal) is_fenced() bool
 pub fn (w &Wal) durability() pages.DurabilityMode
 pub fn (w &Wal) last_lsn() Lsn
 pub fn (w &Wal) next_lsn() Lsn
@@ -138,11 +140,19 @@ pub fn (w &Wal) copy_raw_bytes_into(mut dst []u8) !int
 pub fn (mut w Wal) set_fault(spec pages.FaultSpec) !
 pub fn (mut w Wal) clear_fault()
 pub fn (mut w Wal) append_begin(tx_id u64) !Lsn
+pub fn (mut w Wal) append_begin_deferred(tx_id u64) !Lsn
 pub fn (mut w Wal) append_page_write(tx_id u64, desc PageWriteDesc) !Lsn
+pub fn (mut w Wal) append_page_write_deferred(tx_id u64, desc PageWriteDesc) !Lsn
 pub fn (mut w Wal) append_commit(tx_id u64) !Lsn
+pub fn (mut w Wal) append_commit_deferred(tx_id u64) !Lsn
 pub fn (mut w Wal) append_abort(tx_id u64) !Lsn
+pub fn (mut w Wal) abort_all_active(ctx &bctx.Context) !u64
 pub fn (mut w Wal) flush_to(target Lsn) !
+pub fn (mut w Wal) flush_to_tier(target Lsn, tier pages.DurabilityMode) !
 pub fn (w &Wal) verify_page_flush_allowed(page_lsn Lsn) !
+pub type CommittedWriteFn = fn (u64, u64, pages.PageId, []u8, voidptr) !
+
+pub fn (w &Wal) replay_committed(after_lsn u64, cb CommittedWriteFn, user_data voidptr) !u64
 pub fn (mut w Wal) checkpoint(ctx &bctx.Context, mut pager pages.Pager, retain_from_lsn Lsn, min_dirty_page_lsn u64) !CheckpointRecord
 pub fn (mut w Wal) close() !
 pub fn (mut w Wal) destroy()

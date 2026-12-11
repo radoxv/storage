@@ -157,4 +157,5 @@ ID/generation tokens (`PageId`, `FrameHandle`, `Lsn`, `CommitTicket`,
 3. **Never pass non-NUL-terminated views to C `&char` APIs** (`ffi-tos-c-call-hazard`).
 4. **Always free caught `IError` values via `base.errors.destroy_error(err)`** under `-gc none` (`mem-or-err-leak`), and avoid `_ := fallible() or { ... }` discards (`mem-or-discard-codegen-bug`).
 5. **Avoid `vlib` Windows `to_wide()` leaks** (`mem-to-wide-buf-leak`) and POSIX `C.stat` leaks (`mem-posix-stat-leak`).
-6. **`vlint.toml` enforces all 61 schema v2 rules** (`gc_none = true`, `v_version = "0.5.3"`) with 0 errors and 0 warnings (`make lint`).
+6. **`vlint.toml` enforces the complete schema v2 rule set** (`gc_none = true`,
+   `v_version = "0.5.3"`) with 0 errors and 0 warnings (`make lint`).

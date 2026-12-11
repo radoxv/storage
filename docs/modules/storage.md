@@ -15,25 +15,31 @@
    CoW `storage.index.BPlusTree` on `storage.pages.Pager`.
 2. **On-Disk Persistence Layout & Restart Identity (`STSB` Superblock):**
    - Directory layout under `open_file(dir_path, cfg)`:
-     - `<dir>/store.lock`: exclusive writer lock preventing concurrent dual-open
-       of the same directory (`err_conflict`).
-     - `<dir>/data.pages`: `Pager` file whose **Page 1** is the `STSB`
-       superblock (`magic 'STSB'`, `version u16(1)`, `store_id u64`,
-       `page_size u32`, `checksum_mode u8`, `btree_meta_page_id u64`,
-       `checkpoint_lsn u64`, `last_commit_ts u64`, `crc32c u32`).
+     - `<dir>/store.lock`: persistent exclusive kernel writer lock
+       (`flock(LOCK_EX|LOCK_NB)` on POSIX, exclusive `CreateFileW` on Windows)
+       preventing concurrent dual-open (`err_conflict`) while releasing
+       automatically on process crash.
+     - `<dir>/data.pages`: `Pager` file whose **Page 1 (slot A)** and
+       **Page 2 (slot B)** store double-slot `STSB` superblocks (`magic 'STSB'`,
+       `version u16(1)`, `store_id u64`, `page_size u32`, `checksum_mode u8`,
+       `btree_meta_page_id u64`, `checkpoint_lsn u64`, `last_commit_ts u64`,
+       `sb_generation u64`, `crc32c u32` over preceding 52 bytes). Checkpoints
+       write and sync the inactive slot before freeing superseded `BPlusTree`
+       pages.
      - `<dir>/store.wal`: `Wal` file bound to `wal_id == superblock.store_id`
-       (pairing mismatched files fails closed with `err_corrupt`).
+       (pairing mismatched files or missing/0-byte WAL alongside `data.pages`
+       fails closed with `err_corrupt`).
    - **KV WAL payload encoding:** each committed transaction writes a single
      `page_write` batch payload (`magic 'KVTX'`, `commit_ts u64`, `op_count u32`,
      followed by `(op u8 [1=put, 2=delete], key_len u32, val_len u32, key, val)`)
      wrapped in `tx_begin` + `tx_commit`.
    - **Crash recovery (`open_file` / `open_memory_from_images`):** validates
-     `STSB` superblock and `wal_id`, loads checkpointed KV entries from
-     `BPlusTree` at `btree_meta_page_id` into `MvccStore` via
-     `restore_committed`, replays committed WAL batches with
-     `lsn > superblock.checkpoint_lsn`, discards uncommitted/torn tails per
-     `cfg.recovery`, and advances `current_ts` so subsequent commits receive
-     strictly newer timestamps.
+     both `STSB` superblock slots (tolerating one corrupt slot if the other is
+     valid, selecting the higher `sb_generation`) and `wal_id`, coalesces
+     checkpointed `BPlusTree` entries and committed WAL batches with
+     `lsn > superblock.checkpoint_lsn` before seeding live keys into `MvccStore`,
+     advances `current_ts` via `advance_ts`, and aborts any uncommitted WAL
+     loser transactions via `abort_all_active`.
 3. **Two-Phase WAL-Before-MVCC Commit & Fencing:**
    - Under one commit lock: `mvcc.prepare_commit` validates conflicts & quotas
      (0 WAL writes on conflict) -> WAL preflight & append (`disk_full` aborts
