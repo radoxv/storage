@@ -400,7 +400,7 @@ fn decode_kvtx_payload(buf []u8) !(u64, []TxOp) {
 	if commit_ts == 0 {
 		return errors.new_literal(err_corrupt, .corrupt, 'kvtx commit_ts must be positive')
 	}
-	if u64(op_count) * u64(kvtx_op_header_bytes) > u64(buf.len - kvtx_header_bytes) {
+	if u64(op_count) > u64(buf.len - kvtx_header_bytes) / u64(kvtx_op_header_bytes) {
 		return errors.new_literal(err_corrupt, .corrupt, 'kvtx op_count exceeds payload length')
 	}
 	mut ops := []TxOp{cap: int(op_count)}
