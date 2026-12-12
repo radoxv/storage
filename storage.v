@@ -17,7 +17,7 @@ import sync
 import sync.stdatomic
 
 // version is the current library release version matching v.mod.
-pub const version = '0.1.2'
+pub const version = '0.1.3'
 
 // Superblock binary framing constants (Page 1 of data.pages).
 pub const store_superblock_magic = [u8(`S`), `T`, `S`, `B`]!
@@ -41,6 +41,7 @@ pub const err_limit_exceeded = 40014
 pub const err_invalid_key = 40015
 pub const err_invalid_horizon = 40016
 pub const err_fenced = 40017
+pub const err_buffer_too_small = 40018
 
 struct StoreIdCounter {
 mut:
@@ -1669,6 +1670,7 @@ pub fn (mut s Store) clone_handle() !Store {
 
 // export_images_into copies the current raw backing pages and WAL images into caller buffers
 // (for deterministic crash-without-graceful-close simulation in memory).
+// If either buffer is too small, it returns err_buffer_too_small without modifying either.
 pub fn (s &Store) export_images_into(mut pages_dst []u8, mut wal_dst []u8) !(int, int) {
 	if !s.initialized || s.state == unsafe { nil } {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'store is uninitialized')
@@ -1680,6 +1682,11 @@ pub fn (s &Store) export_images_into(mut pages_dst []u8, mut wal_dst []u8) !(int
 	}
 	if st.closed {
 		return errors.new_literal(err_closed, .closed, 'store is closed')
+	}
+	pages_len := st.pager.raw_size_bytes()
+	wal_len := st.wal_log.size_bytes()
+	if u64(pages_dst.len) < pages_len || u64(wal_dst.len) < wal_len {
+		return errors.new_literal(err_buffer_too_small, .invalid_input, 'destination buffer too small for store images')
 	}
 	p_bytes := st.pager.copy_raw_bytes_into(mut pages_dst) or { return map_pager_err(err) }
 	w_bytes := st.wal_log.copy_raw_bytes_into(mut wal_dst) or { return map_wal_err(err) }

@@ -4,6 +4,10 @@ User-visible changes, newest release first.
 
 ## [Unreleased]
 
+## 0.1.3
+
+- `Store.export_images_into` now returns `err_buffer_too_small` without modifying either output buffer if either destination is too small.
+
 ## 0.1.2
 
 - Include `<bcrypt.h>` in `storage.journal` so Windows MinGW GCC can compile calls to `BCryptGenRandom`.

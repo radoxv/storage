@@ -655,6 +655,39 @@ fn test_file_store_exclusive_lock_checkpoint_reopen_and_corrupt_wal() ! {
 	st2.close()!
 }
 
+fn test_export_images_into_leaves_both_buffers_unchanged_on_short_destination() ! {
+	cfg := mem_store_cfg()
+	mut st := open_memory(cfg)!
+	defer {
+		st.destroy()
+	}
+	for short_pages in [false, true]! {
+		pages_len := if short_pages { 1 } else { cfg.max_pages * cfg.page_size }
+		wal_len := if short_pages { int(cfg.max_wal_bytes) } else { 1 }
+		mut pages_dst := []u8{len: pages_len, init: 0xaa}
+		mut wal_dst := []u8{len: wal_len, init: 0xbb}
+		defer {
+			unsafe {
+				pages_dst.free()
+				wal_dst.free()
+			}
+		}
+		if _, _ := st.export_images_into(mut pages_dst, mut wal_dst) {
+			assert false
+		} else {
+			code := errors.code_of(err)
+			errors.destroy_error(err)
+			for b in pages_dst {
+				assert b == 0xaa
+			}
+			for b in wal_dst {
+				assert b == 0xbb
+			}
+			assert code == err_buffer_too_small
+		}
+	}
+}
+
 fn test_open_memory_from_images_mismatched_wal_rejected() ! {
 	mut st1 := open_memory(mem_store_cfg())!
 	defer {
