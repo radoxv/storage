@@ -348,6 +348,10 @@ fn encode_jsnp_frame(mut dst []u8, jid u64, at_seq u64, payload []u8, has_crc bo
 	return pcrc
 }
 
+fn encode_jsnp_frame_discard_crc(mut dst []u8, jid u64, at_seq u64, payload []u8, has_crc bool) ! {
+	_ = encode_jsnp_frame(mut dst, jid, at_seq, payload, has_crc)!
+}
+
 // encode_into serializes s into caller-provided dst in canonical JSNP format.
 pub fn (s &Snapshot) encode_into(mut dst []u8) !int {
 	if !s.initialized {
@@ -1766,7 +1770,7 @@ pub fn (mut j Journal) compact_before(seq_floor u64) !u64 {
 
 	encode_jrhd_header(mut new_buf[0..journal_file_header_bytes], j.jid, seq_floor,
 		j.latest_snap.seq_val, u32(jsnp_len), has_crc)!
-	_ = encode_jsnp_frame(mut new_buf[journal_file_header_bytes..journal_file_header_bytes + jsnp_len],
+	encode_jsnp_frame_discard_crc(mut new_buf[journal_file_header_bytes..journal_file_header_bytes + jsnp_len],
 		j.jid, j.latest_snap.seq_val, j.latest_snap.payload, has_crc)!
 
 	mut new_entries := []JournalEntry{len: retained_count, cap: retained_count}

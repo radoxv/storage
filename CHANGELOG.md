@@ -4,6 +4,11 @@ User-visible changes, newest release first.
 
 ## [Unreleased]
 
+## 0.1.4
+
+- Avoid a potential memory leak in `Journal.compact_before` under V 0.5.3 with `-gc none`.
+- Enable all 72 vlint 0.3.4 rules and fail linting on warnings or stale suppressions.
+
 ## 0.1.3
 
 - `Store.export_images_into` now returns `err_buffer_too_small` without modifying either output buffer if either destination is too small.

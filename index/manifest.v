@@ -152,7 +152,7 @@ fn decode_manifest_bytes(raw []u8, cfg ManifestConfig) !ManifestVersion {
 		return errors.new_literal(err_budget_exceeded, .limit_exceeded, 'manifest table count exceeds ceiling')
 	}
 	if u64(tcount) > u64(max_int)
-		|| u64(tcount) * u64(manifest_entry_fixed_bytes) > u64(raw.len - manifest_min_bytes) {
+		|| u64(tcount) > u64(raw.len - manifest_min_bytes) / u64(manifest_entry_fixed_bytes) {
 		return errors.new_literal(err_corrupt_index, .corrupt, 'manifest table count exceeds payload')
 	}
 	if has_crc {
