@@ -1,7 +1,7 @@
 Module {
 	name: 'storage'
 	description: 'Explicit-lifetime V storage engine library: transactional KV store with savepoints and fallible cursors, CRC32C append-only journal with snapshots and replay, checksummed fixed-size pager with Clock buffer pool and free-page bitmap, write-ahead log with idempotent redo/undo recovery and group commit, page-backed B+tree/manifest/LSM indexes, and Snapshot Isolation MVCC with horizon-safe vacuum'
-	version: '0.1.2'
+	version: '0.1.3'
 	license: 'MIT'
 	author: 'Lukasz Radkiewicz'
 	repo_url: 'https://github.com/radoxv/storage'

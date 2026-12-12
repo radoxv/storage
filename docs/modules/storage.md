@@ -78,11 +78,12 @@
 | `err_invalid_key` | `40015` | `.invalid_input` | Empty key or invalid range bounds |
 | `err_invalid_horizon` | `40016` | `.invalid_input` | Invalid `vacuum` horizon (`0` or `> current_ts`) |
 | `err_fenced` | `40017` | `.unavailable` | Store fenced after post-commit sync failure; reopen/recover required |
+| `err_buffer_too_small` | `40018` | `.invalid_input` | `export_images_into` destination too small; neither buffer is modified |
 
 ## 3. Public API Surface
 
 ```v
-pub const version = '0.1.2'
+pub const version = '0.1.3'
 pub const store_superblock_magic = [u8(`S`), `T`, `S`, `B`]!
 pub const store_format_version = u16(1)
 
