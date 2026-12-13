@@ -1,47 +1,21 @@
 # storage
 
-[![CI](https://github.com/radoxv/storage/actions/workflows/ci.yml/badge.svg)](https://github.com/radoxv/storage/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-![V 0.5.3](https://img.shields.io/badge/V-0.5.3-5d87bf.svg)
-[![GitHub Sponsors](https://img.shields.io/badge/Sponsor-rad--ox-ea4aaa?logo=githubsponsors)](https://github.com/sponsors/rad-ox)
+[![CI](https://img.shields.io/github/actions/workflow/status/radoxv/storage/ci.yml?branch=main&label=CI&style=flat-square)](https://github.com/radoxv/storage/actions/workflows/ci.yml)
+![V 0.5.3](https://img.shields.io/badge/V-0.5.3-5D87BF?style=flat-square)
+[![License: MIT](https://img.shields.io/badge/license-MIT-455A64?style=flat-square)](LICENSE)
+[![Sponsor](https://img.shields.io/badge/sponsor-rad--ox-EA4AAA?style=flat-square&logo=githubsponsors)](https://github.com/sponsors/rad-ox)
 
-Explicit-lifetime, crash-testable storage engine primitives for **V**: a
-transactional KV store with nested savepoints and fallible cursors, a CRC32C
-append-only journal with snapshots and prefix recovery, a checksummed
-fixed-size pager with Clock buffer pool and free-page bitmap, a write-ahead log
-with idempotent redo/undo recovery and group commit, page-backed B+tree,
-atomic manifest, and budgeted LSM indexes, and Snapshot Isolation MVCC with
-horizon-safe vacuum.
+Storage engine building blocks for V: a transactional KV store with savepoints
+and cursors, a CRC32C append-only journal, a checksummed pager with Clock
+buffer pool, a redo/undo WAL, B+tree and LSM indexes, and Snapshot Isolation MVCC.
 
-- **Explicit lifecycle:** owning types (`Store`, `Transaction`, `Cursor`,
-  `Journal`, `Pager`, `BufferPool`, `Wal`, `BPlusTree`, `Manifest`, `LsmTree`,
-  `MvccStore`, owned `Page`/`Record`/`Row`/`LookupResult`) release heap and OS
-  descriptors idempotently via `close()` / `destroy()`.
-- **Mechanism separated from policy:** durability mode (`DurabilityMode`),
-  checksum policy (`codec.ChecksumPolicy`), recovery mode (`RecoveryMode` /
-  `WalRecoveryPolicy`), isolation level (`IsolationLevel`), conflict policy
-  (`ConflictPolicy`), page sizes, quotas, and compaction budgets are always
-  supplied explicitly. Zero values and `.unset` enums fail closed.
-- **Honest durability:** `append` and `write` never silently imply `fsync`.
-  Durability tiers (`.memory_only`, `.buffered_write`, `.fsync_data`,
-  `.fsync_full`) declare the exact OS barrier invoked; volatile disk/controller
-  write-back caches outside kernel control are documented explicitly.
-- **Minimal acyclic DAG & ecosystem harmony:** supports default GC and
-  `-gc none`. Reuses the published upstream V6 stack —
-  [`radoxv/base`](https://github.com/radoxv/base),
-  [`radoxv/memory`](https://github.com/radoxv/memory),
-  [`radoxv/kernels`](https://github.com/radoxv/kernels) (confined strictly to
-  `storage.pages` for hardware SSE4.2 + scalar-fallback `bits.crc32c*` and
-  `bytes.equal_bytes`),
-  [`radoxv/collections`](https://github.com/radoxv/collections),
-  [`radoxv/codec`](https://github.com/radoxv/codec) (`codec.ChecksumPolicy`,
-  `codec.Writer`, `codec.Reader`), and
-  [`radoxv/tasks`](https://github.com/radoxv/tasks) (`tasks.byteio`) — with
-  exact pinned tags in [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+- **Explicit cleanup:** `close()` and `destroy()` release heap buffers and OS file descriptors idempotently in both default GC and `-gc none`.
+- **Configurable barriers:** durability tiers, checksums, recovery modes, conflict policies, and compaction budgets are chosen by the caller; `.unset` values return errors.
+- **Crash-testable:** includes fault-injectable pagers and CRC32C checks across pages, journals, WAL frames, and manifests.
 
 ## Installation
 
-Add `storage` and its runtime dependencies to your `v.mod`:
+Add `storage` and its direct dependencies to your `v.mod` (exact tested refs live in [`.github/workflows/ci.yml`](.github/workflows/ci.yml)):
 
 ```v
 Module {
@@ -61,9 +35,8 @@ Module {
 
 ## Quick Start
 
-Open a transactional in-memory KV store with CRC32C verification, stage writes
-with a savepoint, roll back the savepoint, commit, and scan with a fallible
-cursor under `-gc none`.
+Open an in-memory KV store, roll back a savepoint, commit, and scan the
+committed key with a fallible cursor:
 
 ```v
 module main
@@ -106,26 +79,9 @@ fn run() ! {
 		tx.destroy()
 	}
 
-	key_a := [u8(`a`), `l`, `p`, `h`, `a`]
-	defer {
-		unsafe { key_a.free() }
-	}
-	val_a := [u8(`1`)]
-	defer {
-		unsafe { val_a.free() }
-	}
-	key_b := [u8(`b`), `e`, `t`, `a`]
-	defer {
-		unsafe { key_b.free() }
-	}
-	val_b := [u8(`2`)]
-	defer {
-		unsafe { val_b.free() }
-	}
-
-	tx.put(key_a, val_a)!
+	tx.put('alpha'.bytes(), '1'.bytes())!
 	sp := tx.savepoint()!
-	tx.put(key_b, val_b)!
+	tx.put('beta'.bytes(), '2'.bytes())!
 	tx.rollback_to(sp)!
 	tx.commit()!
 
@@ -137,22 +93,13 @@ fn run() ! {
 	defer {
 		rtx.destroy()
 	}
-
 	mut cur := rtx.scan(storage.unbounded_bound(), storage.unbounded_bound())!
 	defer {
 		cur.destroy()
 	}
-	mut count := 0
-	for {
-		mut row, ok := cur.next()!
-		if !ok {
-			break
-		}
-		assert row.key_view().len == key_a.len && row.key_view()[0] == `a`
-		row.destroy()
-		count++
-	}
-	assert count == 1
+	mut row, ok := cur.next()!
+	assert ok && row.key_view().len == 5 && row.key_view()[0] == `a`
+	row.destroy()
 }
 
 fn main() {
@@ -164,74 +111,59 @@ fn main() {
 }
 ```
 
-See the [example entrypoint](examples/basic/main.v) covering all 6 storage
-surfaces (`Store`, `Journal`, `Pager`, `Wal`, `BPlusTree`/`Manifest`/`LsmTree`,
-and `MvccStore`).
+See [`examples/basic/main.v`](examples/basic/main.v) for all 6 modules
+(journal, pager, WAL, B+tree/LSM, and MVCC, verified leak-free under `-gc none`
+with `make lsan`).
 
 ## Modules
 
-| Module | Import | V6 Surface | Use it for |
-|---|---|---|---|
-| [Storage](docs/modules/storage.md) | `import storage` | `storage` | Transactional KV `Store`, `Transaction`, nested `Savepoint`, fallible `Cursor`, WAL-backed commit/recovery |
-| [Journal](docs/modules/journal.md) | `import storage.journal` | `journal` | Append-only CRC32C framed event `Journal`, aligned `Snapshot`, prefix `ReplayCursor`, retention compaction, `tasks.byteio` export |
-| [Pages](docs/modules/pages.md) | `import storage.pages` | `storage.pages` | Checksummed fixed-size `Page`/`PageId`, `Pager` (file + memory + fault injection), Clock `BufferPool` (`pin`/`unpin`), `FreePageMap` bitmap, canonical `crc32c` |
-| [WAL](docs/modules/wal.md) | `import storage.wal` | `storage.log` | Transactional `Wal` (`Lsn`, WAL-before-page enforcement), idempotent redo/undo `Recovery`, safe `Checkpoint`, `CommitGroup` group commit |
-| [Index](docs/modules/index.md) | `import storage.index` | `storage.index` | Page-backed `BPlusTree` + fallible `RangeCursor`, atomic CRC32C `Manifest`, and tombstone/snapshot-preserving `LsmTree` with compaction budget |
-| [MVCC](docs/modules/mvcc.md) | `import storage.mvcc` | `storage.mvcc` | `Version`, pinned `Snapshot`, `VersionChain`, thread-safe `MvccStore` (First-Committer-Wins Snapshot Isolation), and reader-safe `Vacuum` |
+`storage.wal` avoids colliding with `vlib/log`.
 
-> **Why `storage.wal` instead of `storage.log`?** Naming the WAL submodule
-> `wal/` avoids shadowing V's standard `vlib/log` module (enforced by
-> `build-submodule-vlib-conflict` in [`vlint.toml`](vlint.toml)). See
-> [docs/architecture.md](docs/architecture.md).
+| Module | Import | Summary |
+| :--- | :--- | :--- |
+| [Storage](docs/modules/storage.md) | `import storage` | Transactional KV `Store`, `Transaction`, nested `Savepoint`, fallible `Cursor`, WAL-backed commit |
+| [Journal](docs/modules/journal.md) | `import storage.journal` | Append-only CRC32C `Journal`, `Snapshot`, `ReplayCursor`, retention compaction, `tasks.byteio` export |
+| [Pages](docs/modules/pages.md) | `import storage.pages` | Checksummed `Page`/`PageId`, `Pager` (file, memory, fault injection), Clock `BufferPool`, `FreePageMap`, `crc32c` |
+| [WAL](docs/modules/wal.md) | `import storage.wal` | `Wal`, `Lsn`, WAL-before-page enforcement, redo/undo `RecoveryStats`, `CheckpointRecord`, `CommitGroup` |
+| [Index](docs/modules/index.md) | `import storage.index` | Page-backed `BPlusTree` + `RangeCursor`, CRC32C `Manifest`, and budgeted `LsmTree` |
+| [MVCC](docs/modules/mvcc.md) | `import storage.mvcc` | `Version`, `Snapshot`, `VersionChain`, thread-safe `MvccStore`, and reader-safe `VacuumReport` |
 
-## Honest Durability & Crash Recovery
+## Scope & Limits
 
-- **Write vs Sync:** `Journal.append`, `Pager.write_page`, and `Wal.append_*`
-  perform explicit OS writes according to the caller-chosen `DurabilityMode`.
-  Under `.buffered_write`, data sits in the OS page cache until `sync()` /
-  `flush_to()` is invoked and is **not** power-loss durable.
-- **OS & Hardware Limits:** `.fsync_data` issues `fdatasync`/`fsync` (POSIX) or
-  `FlushFileBuffers` (Windows); `.fsync_full` additionally `fsync`s the parent
-  directory on POSIX file creation and atomic manifest/compaction renames. OS
-  calls cannot guarantee physical platter/NAND permanence if storage firmware
-  ignores flush barriers or enables volatile write-back caches.
-- **Torn Writes & Corruption:** Every page, journal record, WAL frame, and
-  manifest version carries a Castagnoli CRC32C checksum (unless `.none_checksum`
-  is explicitly configured) plus structural header/ID checks. Torn tail records
-  at EOF are detected and either fail closed (`.strict_fail`) or truncate back
-  to the last intact record boundary (`.truncate_corrupt_tail`); mid-file
-  corruption **always** fails closed with a `.corrupt` error.
+- **Writes are not fsync:** under `.buffered_write`, writes remain in the OS page cache until `sync()` or `flush_to()` runs and are not power-loss durable.
+- **Hardware caches:** `.fsync_data` issues `fdatasync`/`fsync` (POSIX) or `FlushFileBuffers` (Windows), and `.fsync_full` also syncs the parent directory on POSIX creates/renames; neither can override storage firmware that ignores flush barriers.
+- **Torn tails vs mid-file corruption:** torn records at EOF either fail (`.strict_fail`) or truncate to the last intact boundary (`.truncate_corrupt_tail`); mid-file corruption always returns `.corrupt`.
 
 ## Documentation
 
-- [Architecture and import DAG](docs/architecture.md) · [API design](docs/api-design.md)
-- [Ownership, lifetime, and durability](docs/ownership-lifetime.md) · [Mathematical laws](docs/laws.md)
-- [DRIFT contracts](docs/contract.md) · [Testing](docs/testing.md) · [Governance](docs/governance.md) · [Evidence](docs/evidence.md)
-- [Release checklist](docs/release.md)
+- [Architecture & Import DAG](docs/architecture.md) · [API Design](docs/api-design.md)
+- [Ownership, Lifetime & Durability](docs/ownership-lifetime.md) · [Mathematical Laws](docs/laws.md)
+- [Behaviour Contracts (DRIFT)](docs/contract.md) · [Testing](docs/testing.md) · [Governance](docs/governance.md) · [Evidence](docs/evidence.md) · [Release Checklist](docs/release.md)
 
 ## Verification & Development
 
-Pinned toolchain baselines live in machine-readable files: compiler version in
-[`.v-version`](.v-version) (`V 0.5.3`) and [`tools/v-commit`](tools/v-commit),
-static policy schema in [`vlint.toml`](vlint.toml), and DRIFT CLI/source pins
-in [`tools/drift/cli-version`](tools/drift/cli-version) and
-[`tools/drift/revision`](tools/drift/revision) (6 contracts / 60 cases).
-
-Install the pinned runtime dependencies declared in
-[`.github/workflows/ci.yml`](.github/workflows/ci.yml) into `~/.vmodules/` or
-check them out as sibling directories (`base`, `memory`, `kernels`,
-`collections`, `codec`, `tasks`).
+Pins live in [`.v-version`](.v-version), [`tools/v-commit`](tools/v-commit),
+[`vlint.toml`](vlint.toml), [`tools/drift/cli-version`](tools/drift/cli-version),
+and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (6 contracts / 60
+cases, all owner-approved). Install dependencies in `~/.vmodules` or as sibling
+checkouts.
 
 ```sh
-make check   # imports, docs and Quick Start, external probe, fmt, vet, tests,
-             # ASan/LSan/UBSan, TSan, lint, DRIFT with mutants, bridge provenance
-make package # reproducible source archive and SHA256SUMS in .build/dist
+V_C_ERROR_BUG_REPORT_DISABLED=1 make check   # full local verification gate (includes lsan + tsan)
+make package                                  # reproducible source archive and SHA256SUMS in .build/dist
 ```
 
-[Organization CI](https://github.com/radoxv/.github) runs documentation checks,
-native Linux and Windows tests, and Linux sanitizer, TSan, external-probe, and
-`vlint` checks. The local DRIFT gate is separate from ordinary CI; see
-[docs/governance.md](docs/governance.md) and [docs/evidence.md](docs/evidence.md).
+<details>
+<summary>Individual verification targets</summary>
+
+`make check-imports`, `make check-docs`, `make ext-probe`, `make fmt`, `make vet`, `make test`, `make lsan`, `make tsan`, `make lint`, `make drift-check`, `make drift-gate`, and `make bridge-provenance`.
+
+</details>
+
+Shared CI in [`radoxv/.github`](https://github.com/radoxv/.github) runs docs
+checks, native Linux/Windows tests, Linux ASan/LSan/UBSan and TSan checks,
+`vlint`, and DRIFT schema validation. The mutation-backed DRIFT gate runs
+locally and on protected releases.
 
 ## Community & Support
 
@@ -239,4 +171,6 @@ native Linux and Windows tests, and Linux sanitizer, TSan, external-probe, and
 - [Support](https://github.com/radoxv/.github/blob/main/SUPPORT.md) · [Security reporting](.github/SECURITY.md) · [Changelog](CHANGELOG.md)
 - Sponsor development on GitHub Sponsors: [rad-ox](https://github.com/sponsors/rad-ox)
 
-Released under the [MIT License](LICENSE).
+## License
+
+MIT — see [`LICENSE`](LICENSE).
