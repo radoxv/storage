@@ -119,15 +119,348 @@ fn compare_lsm_entries_val(a LsmEntry, b LsmEntry) int {
 	return 0
 }
 
-fn compare_lsm_entries(a &LsmEntry, b &LsmEntry) int {
-	return compare_lsm_entries_val(*a, *b)
+fn compare_lsm_entry_ptrs(a &LsmEntry, b &LsmEntry) int {
+	kcmp := compare_bytes_lex(a.key, b.key)
+	if kcmp != 0 {
+		return kcmp
+	}
+	if a.seq > b.seq {
+		return -1
+	}
+	if a.seq < b.seq {
+		return 1
+	}
+	return 0
 }
 
-fn sort_lsm_entries(mut entries []LsmEntry) {
-	if entries.len <= 1 {
+struct SortedSnapshotPins {
+mut:
+	data []u64
+	len  int
+}
+
+fn (mut p SortedSnapshotPins) destroy() {
+	if p.data.cap > 0 {
+		unsafe { p.data.free() }
+	}
+	p.data = []u64{}
+	p.len = 0
+}
+
+fn sift_down_u64(mut arr []u64, start int, end int) {
+	mut root := start
+	for root < end / 2 {
+		left := root * 2 + 1
+		mut largest := root
+		if arr[left] > arr[largest] {
+			largest = left
+		}
+		right := left + 1
+		if right < end && arr[right] > arr[largest] {
+			largest = right
+		}
+		if largest == root {
+			break
+		}
+		tmp := arr[root]
+		arr[root] = arr[largest]
+		arr[largest] = tmp
+		root = largest
+	}
+}
+
+fn sort_u64_asc(mut arr []u64) {
+	n := arr.len
+	if n <= 1 {
 		return
 	}
-	entries.sort_with_compare(compare_lsm_entries)
+	for i := n / 2 - 1; i >= 0; i-- {
+		sift_down_u64(mut arr, i, n)
+	}
+	for end := n - 1; end > 0; end-- {
+		tmp := arr[0]
+		arr[0] = arr[end]
+		arr[end] = tmp
+		sift_down_u64(mut arr, 0, end)
+	}
+}
+
+fn prepare_sorted_snapshot_pins(snaps []LsmSnapshotState) SortedSnapshotPins {
+	if snaps.len == 0 {
+		return SortedSnapshotPins{}
+	}
+	mut data := []u64{len: snaps.len, cap: snaps.len}
+	mut is_sorted := true
+	for i in 0 .. snaps.len {
+		seq := snaps[i].seq
+		data[i] = seq
+		if i > 0 && seq < data[i - 1] {
+			is_sorted = false
+		}
+	}
+	if !is_sorted {
+		sort_u64_asc(mut data)
+	}
+	mut uniq := 1
+	for i in 1 .. data.len {
+		if data[i] != data[uniq - 1] {
+			data[uniq] = data[i]
+			uniq += 1
+		}
+	}
+	return SortedSnapshotPins{
+		data: data
+		len:  uniq
+	}
+}
+
+fn lower_bound_u64(pins []u64, pin_len int, target u64) int {
+	mut lo := 0
+	mut hi := pin_len
+	for lo < hi {
+		mid := lo + (hi - lo) / 2
+		if pins[mid] < target {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo
+}
+
+// snapshot_pins_need_version returns true iff some pin in sorted pins[0..pin_len]
+// satisfies cur_seq <= pin < prev_seq without +-1 arithmetic (overflow-free across u64).
+fn snapshot_pins_need_version(pins []u64, pin_len int, cur_seq u64, prev_seq u64) bool {
+	if pin_len == 0 || cur_seq >= prev_seq {
+		return false
+	}
+	if pins[pin_len - 1] < cur_seq || pins[0] >= prev_seq {
+		return false
+	}
+	pos := lower_bound_u64(pins, pin_len, cur_seq)
+	return pos < pin_len && pins[pos] < prev_seq
+}
+
+// LsmLoserTree performs an O(log K) k-way merge over K sorted LSM runs using
+// preallocated index arrays (tree[0] holds the active winning run index).
+struct LsmLoserTree {
+mut:
+	k    int
+	pos  []int
+	tree []int
+}
+
+fn (mut t LsmLoserTree) destroy() {
+	if t.pos.cap > 0 {
+		unsafe { t.pos.free() }
+	}
+	if t.tree.cap > 0 {
+		unsafe { t.tree.free() }
+	}
+	t.pos = []int{}
+	t.tree = []int{}
+	t.k = 0
+}
+
+fn lsm_cursor_less(runs []LsmRun, pos []int, a int, b int) bool {
+	a_done := pos[a] >= runs[a].entries.len
+	b_done := pos[b] >= runs[b].entries.len
+	if a_done {
+		return false
+	}
+	if b_done {
+		return true
+	}
+	cmp := compare_lsm_entry_ptrs(&runs[a].entries[pos[a]], &runs[b].entries[pos[b]])
+	if cmp != 0 {
+		return cmp < 0
+	}
+	// Tie-breaker for equal (key, seq): newer run (higher index) precedes older run.
+	return a > b
+}
+
+fn new_lsm_loser_tree(runs []LsmRun) LsmLoserTree {
+	k := runs.len
+	if k == 0 {
+		return LsmLoserTree{}
+	}
+	mut pos := []int{len: k, cap: k}
+	mut tree := []int{len: k, cap: k}
+	if k == 1 {
+		tree[0] = 0
+		return LsmLoserTree{
+			k:    k
+			pos:  pos
+			tree: tree
+		}
+	}
+	mut winners := []int{len: k, cap: k}
+	defer {
+		unsafe { winners.free() }
+	}
+	for u := k - 1; u >= 1; u-- {
+		lc := u * 2
+		rc := lc + 1
+		left := if lc >= k { lc - k } else { winners[lc] }
+		right := if rc >= k { rc - k } else { winners[rc] }
+		if lsm_cursor_less(runs, pos, left, right) {
+			winners[u] = left
+			tree[u] = right
+		} else {
+			winners[u] = right
+			tree[u] = left
+		}
+	}
+	tree[0] = winners[1]
+	return LsmLoserTree{
+		k:    k
+		pos:  pos
+		tree: tree
+	}
+}
+
+fn (mut t LsmLoserTree) advance(runs []LsmRun, run_idx int) {
+	t.pos[run_idx] += 1
+	mut winner := run_idx
+	mut p := (run_idx + t.k) / 2
+	for p > 0 {
+		loser := t.tree[p]
+		if lsm_cursor_less(runs, t.pos, loser, winner) {
+			t.tree[p] = winner
+			winner = loser
+		}
+		p /= 2
+	}
+	t.tree[0] = winner
+}
+
+struct LsmMergeOutput {
+mut:
+	entries              []LsmEntry
+	tombstones_preserved u64
+	tombstones_dropped   u64
+}
+
+fn (mut o LsmMergeOutput) destroy_entries() {
+	for i in 0 .. o.entries.len {
+		o.entries[i].destroy()
+	}
+	if o.entries.cap > 0 {
+		unsafe { o.entries.free() }
+	}
+	o.entries = []LsmEntry{}
+}
+
+fn merge_lsm_runs(runs []LsmRun, total_entries int, snaps []LsmSnapshotState) LsmMergeOutput {
+	if total_entries == 0 || runs.len == 0 {
+		return LsmMergeOutput{}
+	}
+	mut pins := prepare_sorted_snapshot_pins(snaps)
+	defer {
+		pins.destroy()
+	}
+	mut lt := new_lsm_loser_tree(runs)
+	defer {
+		lt.destroy()
+	}
+
+	mut merged := []LsmEntry{cap: total_entries}
+	mut tombs_preserved := u64(0)
+	mut tombs_dropped := u64(0)
+
+	for {
+		w := lt.tree[0]
+		if lt.pos[w] >= runs[w].entries.len {
+			break
+		}
+		e0_run := w
+		e0_idx := lt.pos[w]
+		e0 := &runs[e0_run].entries[e0_idx]
+		group_key := e0.key
+		mut prev_seq := e0.seq
+		mut e0_emitted := false
+		if !e0.deleted {
+			merged << LsmEntry{
+				key:     clone_bytes(e0.key)
+				seq:     e0.seq
+				deleted: false
+				val:     clone_bytes(e0.val)
+			}
+			e0_emitted = true
+		}
+		lt.advance(runs, w)
+
+		for {
+			nw := lt.tree[0]
+			if lt.pos[nw] >= runs[nw].entries.len {
+				break
+			}
+			ne_idx := lt.pos[nw]
+			ne := &runs[nw].entries[ne_idx]
+			if !pages.equal_bytes(group_key, ne.key) {
+				break
+			}
+			cur_seq := ne.seq
+			if snapshot_pins_need_version(pins.data, pins.len, cur_seq, prev_seq) {
+				if !e0_emitted {
+					merged << LsmEntry{
+						key:     clone_bytes(e0.key)
+						seq:     e0.seq
+						deleted: true
+						val:     clone_bytes(e0.val)
+					}
+					tombs_preserved += 1
+					e0_emitted = true
+				}
+				merged << LsmEntry{
+					key:     clone_bytes(ne.key)
+					seq:     ne.seq
+					deleted: ne.deleted
+					val:     clone_bytes(ne.val)
+				}
+				if ne.deleted {
+					tombs_preserved += 1
+				}
+			} else if ne.deleted {
+				tombs_dropped += 1
+			}
+			prev_seq = cur_seq
+			lt.advance(runs, nw)
+		}
+
+		if e0.deleted && !e0_emitted {
+			tombs_dropped += 1
+		}
+	}
+
+	if merged.len == 0 {
+		if merged.cap > 0 {
+			unsafe { merged.free() }
+		}
+		return LsmMergeOutput{
+			entries:              []LsmEntry{}
+			tombstones_preserved: tombs_preserved
+			tombstones_dropped:   tombs_dropped
+		}
+	}
+	if merged.len < merged.cap / 2 {
+		mut shrunk := []LsmEntry{cap: merged.len}
+		for i in 0 .. merged.len {
+			shrunk << merged[i]
+		}
+		unsafe { merged.free() }
+		return LsmMergeOutput{
+			entries:              shrunk
+			tombstones_preserved: tombs_preserved
+			tombstones_dropped:   tombs_dropped
+		}
+	}
+
+	return LsmMergeOutput{
+		entries:              merged
+		tombstones_preserved: tombs_preserved
+		tombstones_dropped:   tombs_dropped
+	}
 }
 
 fn encode_lsst_bytes(table_id u64, level u8, entries []LsmEntry, checksum codec.ChecksumPolicy) ![]u8 {
@@ -791,6 +1124,9 @@ pub fn (mut l LsmTree) compact(budget resources.Limit) !CompactionReport {
 	mut max_level := u8(0)
 	for i in 0 .. l.runs.len {
 		total_bytes += l.runs[i].byte_size
+		if l.runs[i].entries.len > max_int - total_entries {
+			return errors.new_literal(err_budget_exceeded, .limit_exceeded, 'compaction entry count overflow')
+		}
 		total_entries += l.runs[i].entries.len
 		if l.runs[i].level > max_level {
 			max_level = l.runs[i].level
@@ -800,88 +1136,9 @@ pub fn (mut l LsmTree) compact(budget resources.Limit) !CompactionReport {
 		return errors.new_literal(err_budget_exceeded, .limit_exceeded, 'compaction budget exceeded')
 	}
 
-	mut all_entries := []LsmEntry{cap: total_entries}
-	for i in 0 .. l.runs.len {
-		for j in 0 .. l.runs[i].entries.len {
-			e := &l.runs[i].entries[j]
-			all_entries << LsmEntry{
-				key:     clone_bytes(e.key)
-				seq:     e.seq
-				deleted: e.deleted
-				val:     clone_bytes(e.val)
-			}
-		}
-	}
-	defer {
-		for i in 0 .. all_entries.len {
-			all_entries[i].destroy()
-		}
-		if all_entries.cap > 0 {
-			unsafe { all_entries.free() }
-		}
-	}
-	sort_lsm_entries(mut all_entries)
-
-	mut merged := []LsmEntry{cap: all_entries.len}
-	mut tombs_preserved := u64(0)
-	mut tombs_dropped := u64(0)
-
-	mut g_start := 0
-	for g_start < all_entries.len {
-		mut g_end := g_start + 1
-		for g_end < all_entries.len
-			&& compare_bytes_lex(all_entries[g_start].key, all_entries[g_end].key) == 0 {
-			g_end += 1
-		}
-
-		// Determine which older versions (g_start+1 .. g_end) are needed by active snapshots.
-		mut keep := []bool{len: g_end - g_start, cap: g_end - g_start}
-		mut any_older_kept := false
-		for idx := g_start + 1; idx < g_end; idx++ {
-			cur_seq := all_entries[idx].seq
-			prev_seq := all_entries[idx - 1].seq
-			mut needed := false
-			for s in 0 .. l.snapshots.len {
-				pin := l.snapshots[s].seq
-				if cur_seq <= pin && prev_seq > pin {
-					needed = true
-					break
-				}
-			}
-			if needed {
-				keep[idx - g_start] = true
-				any_older_kept = true
-				if all_entries[idx].deleted {
-					tombs_preserved += 1
-				}
-			} else if all_entries[idx].deleted {
-				tombs_dropped += 1
-			}
-		}
-
-		if !all_entries[g_start].deleted {
-			keep[0] = true
-		} else if any_older_kept {
-			keep[0] = true
-			tombs_preserved += 1
-		} else {
-			keep[0] = false
-			tombs_dropped += 1
-		}
-
-		for idx in g_start .. g_end {
-			if keep[idx - g_start] {
-				merged << LsmEntry{
-					key:     clone_bytes(all_entries[idx].key)
-					seq:     all_entries[idx].seq
-					deleted: all_entries[idx].deleted
-					val:     clone_bytes(all_entries[idx].val)
-				}
-			}
-		}
-		unsafe { keep.free() }
-		g_start = g_end
-	}
+	mut merge_out := merge_lsm_runs(l.runs, total_entries, l.snapshots)
+	tombs_preserved := merge_out.tombstones_preserved
+	tombs_dropped := merge_out.tombstones_dropped
 
 	runs_merged := l.runs.len
 	target_level := if int(max_level) + 1 < l.cfg.max_levels {
@@ -890,8 +1147,8 @@ pub fn (mut l LsmTree) compact(budget resources.Limit) !CompactionReport {
 		u8(l.cfg.max_levels - 1)
 	}
 
-	if merged.len == 0 {
-		unsafe { merged.free() }
+	if merge_out.entries.len == 0 {
+		merge_out.destroy_entries()
 		mut new_ver := ManifestVersion{
 			version:       l.manifest.current_version() + 1
 			next_table_id: l.next_table_id
@@ -929,21 +1186,15 @@ pub fn (mut l LsmTree) compact(budget resources.Limit) !CompactionReport {
 	}
 
 	new_tid := l.next_table_id
-	raw := encode_lsst_bytes(new_tid, target_level, merged, l.cfg.checksum) or {
-		for i in 0 .. merged.len {
-			merged[i].destroy()
-		}
-		unsafe { merged.free() }
+	raw := encode_lsst_bytes(new_tid, target_level, merge_out.entries, l.cfg.checksum) or {
+		merge_out.destroy_entries()
 		return err
 	}
 	defer {
 		unsafe { raw.free() }
 	}
 	l.check_io_fault(false) or {
-		for i in 0 .. merged.len {
-			merged[i].destroy()
-		}
-		unsafe { merged.free() }
+		merge_out.destroy_entries()
 		return err
 	}
 
@@ -953,20 +1204,17 @@ pub fn (mut l LsmTree) compact(budget resources.Limit) !CompactionReport {
 			unsafe { fpath.free() }
 		}
 		idx_write_new_file_sync(fpath, raw, l.cfg.durability) or {
-			for i in 0 .. merged.len {
-				merged[i].destroy()
-			}
-			unsafe { merged.free() }
+			merge_out.destroy_entries()
 			return err
 		}
 	}
 
-	min_k := clone_bytes(merged[0].key)
-	max_k := clone_bytes(merged[merged.len - 1].key)
+	min_k := clone_bytes(merge_out.entries[0].key)
+	max_k := clone_bytes(merge_out.entries[merge_out.entries.len - 1].key)
 	mut new_run := LsmRun{
 		table_id:  new_tid
 		level:     target_level
-		entries:   merged
+		entries:   merge_out.entries
 		min_key:   min_k
 		max_key:   max_k
 		byte_size: u64(raw.len)

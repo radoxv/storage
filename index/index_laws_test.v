@@ -473,3 +473,285 @@ fn test_law_lsm_tombstones_snapshots_and_compaction() ! {
 	}
 	lsm2.destroy()
 }
+
+fn law_oracle_pins_need_version(snaps []LsmSnapshotState, cur_seq u64, prev_seq u64) bool {
+	for i in 0 .. snaps.len {
+		pin := snaps[i].seq
+		if cur_seq <= pin && prev_seq > pin {
+			return true
+		}
+	}
+	return false
+}
+
+fn law_oracle_merge_linear(runs []LsmRun, snaps []LsmSnapshotState) LsmMergeOutput {
+	mut total := 0
+	for i in 0 .. runs.len {
+		total += runs[i].entries.len
+	}
+	if total == 0 || runs.len == 0 {
+		return LsmMergeOutput{}
+	}
+	mut pos := []int{len: runs.len, cap: runs.len}
+	defer {
+		unsafe { pos.free() }
+	}
+	mut ordered := []LsmEntry{cap: total}
+	defer {
+		for i in 0 .. ordered.len {
+			ordered[i].destroy()
+		}
+		unsafe { ordered.free() }
+	}
+	for _ in 0 .. total {
+		mut best_r := -1
+		for r in 0 .. runs.len {
+			if pos[r] >= runs[r].entries.len {
+				continue
+			}
+			if best_r < 0 {
+				best_r = r
+				continue
+			}
+			cmp := compare_lsm_entries_val(runs[r].entries[pos[r]], runs[best_r].entries[pos[best_r]])
+			if cmp < 0 || (cmp == 0 && r > best_r) {
+				best_r = r
+			}
+		}
+		be := &runs[best_r].entries[pos[best_r]]
+		ordered << LsmEntry{
+			key:     clone_bytes(be.key)
+			seq:     be.seq
+			deleted: be.deleted
+			val:     clone_bytes(be.val)
+		}
+		pos[best_r] += 1
+	}
+
+	mut merged := []LsmEntry{cap: total}
+	mut tp := u64(0)
+	mut td := u64(0)
+	mut gs := 0
+	for gs < ordered.len {
+		mut ge := gs + 1
+		for ge < ordered.len && compare_bytes_lex(ordered[gs].key, ordered[ge].key) == 0 {
+			ge += 1
+		}
+		mut keep := []bool{len: ge - gs, cap: ge - gs}
+		mut any_older := false
+		for idx := gs + 1; idx < ge; idx++ {
+			if law_oracle_pins_need_version(snaps, ordered[idx].seq, ordered[idx - 1].seq) {
+				keep[idx - gs] = true
+				any_older = true
+				if ordered[idx].deleted {
+					tp += 1
+				}
+			} else if ordered[idx].deleted {
+				td += 1
+			}
+		}
+		if !ordered[gs].deleted {
+			keep[0] = true
+		} else if any_older {
+			keep[0] = true
+			tp += 1
+		} else {
+			keep[0] = false
+			td += 1
+		}
+		for idx in gs .. ge {
+			if keep[idx - gs] {
+				merged << LsmEntry{
+					key:     clone_bytes(ordered[idx].key)
+					seq:     ordered[idx].seq
+					deleted: ordered[idx].deleted
+					val:     clone_bytes(ordered[idx].val)
+				}
+			}
+		}
+		unsafe { keep.free() }
+		gs = ge
+	}
+	if merged.len == 0 {
+		unsafe { merged.free() }
+		return LsmMergeOutput{
+			entries:              []LsmEntry{}
+			tombstones_preserved: tp
+			tombstones_dropped:   td
+		}
+	}
+	return LsmMergeOutput{
+		entries:              merged
+		tombstones_preserved: tp
+		tombstones_dropped:   td
+	}
+}
+
+fn run_lsm_kway_parity_steps(mut lsm LsmTree, mut rng LawPrng, mut hist []LsmOracleVer, mut snaps []LsmSnapshot) ! {
+	mut cur_seq := u64(0)
+	for round in 0 .. 3 {
+		runs_target := if round == 0 {
+			3
+		} else if round == 1 {
+			9
+		} else {
+			33
+		}
+		for lsm.run_count() < runs_target {
+			n_ops := 2 + rng.next_int(8)
+			for _ in 0 .. n_ops {
+				kidx := rng.next_int(14)
+				mut kb := []u8{len: 3, cap: 3}
+				kb[0] = u8(`a` + (kidx % 7))
+				kb[1] = 0x00
+				kb[2] = u8(kidx / 7)
+				if rng.next_int(10) < 4 {
+					lsm.delete(kb) or {
+						unsafe { kb.free() }
+						return err
+					}
+					cur_seq += 1
+					hist << LsmOracleVer{
+						key:     clone_bytes(kb)
+						seq:     cur_seq
+						deleted: true
+						val:     []u8{}
+					}
+				} else {
+					vb := make_law_val(mut rng, int(cur_seq))
+					lsm.put(kb, vb) or {
+						unsafe {
+							kb.free()
+							vb.free()
+						}
+						return err
+					}
+					cur_seq += 1
+					hist << LsmOracleVer{
+						key:     clone_bytes(kb)
+						seq:     cur_seq
+						deleted: false
+						val:     clone_bytes(vb)
+					}
+					unsafe { vb.free() }
+				}
+				unsafe { kb.free() }
+				if snaps.len < 128 && rng.next_int(3) == 0 {
+					s := lsm.snapshot()!
+					snaps << s
+					// Duplicate pin at same seq to stress dedup/binary search.
+					if snaps.len < 128 && rng.next_int(4) == 0 {
+						s2 := lsm.snapshot()!
+						snaps << s2
+					}
+				}
+			}
+			_ = lsm.flush_memtable()!
+		}
+
+		// Randomly release ~25% of snapshots from interior positions before compacting.
+		for _ in 0 .. snaps.len / 4 {
+			if snaps.len == 0 {
+				break
+			}
+			drop_idx := rng.next_int(snaps.len)
+			mut sn := snaps[drop_idx]
+			lsm.release_snapshot(mut sn)!
+			snaps.delete(drop_idx)
+		}
+
+		// Differential check: k-way loser tree + binary search == O(K) linear merge + linear pin scan.
+		mut total_e := 0
+		for i in 0 .. lsm.runs.len {
+			total_e += lsm.runs[i].entries.len
+		}
+		mut got := merge_lsm_runs(lsm.runs, total_e, lsm.snapshots)
+		mut exp := law_oracle_merge_linear(lsm.runs, lsm.snapshots)
+		assert got.tombstones_preserved == exp.tombstones_preserved
+		assert got.tombstones_dropped == exp.tombstones_dropped
+		assert got.entries.len == exp.entries.len
+		for i in 0 .. got.entries.len {
+			assert pages.equal_bytes(got.entries[i].key, exp.entries[i].key)
+			assert got.entries[i].seq == exp.entries[i].seq
+			assert got.entries[i].deleted == exp.entries[i].deleted
+			assert pages.equal_bytes(got.entries[i].val, exp.entries[i].val)
+		}
+		got.destroy_entries()
+		exp.destroy_entries()
+
+		rep := lsm.compact(resources.unlimited_limit())!
+		assert rep.runs_merged >= runs_target
+
+		// Verify live and every active snapshot read against full MVCC history oracle.
+		for kidx in 0 .. 14 {
+			mut qk := []u8{len: 3, cap: 3}
+			qk[0] = u8(`a` + (kidx % 7))
+			qk[1] = 0x00
+			qk[2] = u8(kidx / 7)
+			ef, ev := lsm_oracle_get_at(hist, qk, u64(0xffffffffffffffff))
+			mut lr := lsm.get(qk) or {
+				unsafe { qk.free() }
+				return err
+			}
+			assert lr.is_found() == ef
+			if ef {
+				assert pages.equal_bytes(lr.value_view(), ev)
+			}
+			lr.destroy()
+			for si in 0 .. snaps.len {
+				sf, sv := lsm_oracle_get_at(hist, qk, snaps[si].seq())
+				mut sr := lsm.get_at(snaps[si], qk) or {
+					unsafe { qk.free() }
+					return err
+				}
+				assert sr.is_found() == sf
+				if sf {
+					assert pages.equal_bytes(sr.value_view(), sv)
+				}
+				sr.destroy()
+			}
+			unsafe { qk.free() }
+		}
+	}
+
+	for i in 0 .. snaps.len {
+		mut sn := snaps[i]
+		lsm.release_snapshot(mut sn)!
+	}
+	lsm.close()!
+}
+
+fn test_law_lsm_kway_compaction_and_pin_parity() ! {
+	mut rng := LawPrng{
+		state: u64(0xa0761d6478bd642f)
+	}
+	cfg := LsmConfig{
+		memtable_max_entries: 12
+		memtable_max_bytes:   2048
+		max_key_bytes:        32
+		max_value_bytes:      64
+		max_levels:           6
+		max_snapshots:        160
+		durability:           .memory_only
+		checksum:             .crc32c
+	}
+	mut lsm := open_lsm_memory(cfg)!
+
+	mut hist := []LsmOracleVer{cap: 512}
+	defer {
+		for i in 0 .. hist.len {
+			hist[i].destroy()
+		}
+		unsafe { hist.free() }
+	}
+	mut snaps := []LsmSnapshot{cap: 160}
+	defer {
+		unsafe { snaps.free() }
+	}
+
+	run_lsm_kway_parity_steps(mut lsm, mut rng, mut hist, mut snaps) or {
+		lsm.destroy()
+		return err
+	}
+	lsm.destroy()
+}
