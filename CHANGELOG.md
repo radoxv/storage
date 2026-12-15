@@ -4,6 +4,12 @@ User-visible changes, newest release first.
 
 ## [Unreleased]
 
+## 0.1.5
+
+- **`storage.index`:** replace full-clone sort during `LsmTree.compact` with a streaming O(log K) k-way loser-tree merge over sorted run cursors, eliminating duplicate entry cloning while preserving version precedence, tombstones, snapshot visibility, and error atomicity.
+- **`storage.index`:** replace linear per-version snapshot-pin scanning during `LsmTree.compact` with one-time pin sorting/deduplication and overflow-free binary search (`lower_bound`).
+- Update CI dependency pins (`base` v0.2.4, `kernels` v0.3.0, `collections` v0.2.0, `codec` v0.2.0, `tasks` v0.2.0; `memory` remains v0.2.0) and enable DRIFT evidence attachment in the release workflow.
+
 ## 0.1.4
 
 - Avoid a potential memory leak in `Journal.compact_before` under V 0.5.3 with `-gc none`.
