@@ -662,10 +662,13 @@ fn run_lsm_kway_parity_steps(mut lsm LsmTree, mut rng LawPrng, mut hist []LsmOra
 
 		// Differential check: k-way loser tree + binary search == O(K) linear merge + linear pin scan.
 		mut total_e := 0
+		mut all_idxs := []int{len: lsm.runs.len, cap: lsm.runs.len}
 		for i in 0 .. lsm.runs.len {
 			total_e += lsm.runs[i].entries.len
+			all_idxs[i] = i
 		}
-		mut got := merge_lsm_runs(lsm.runs, total_e, lsm.snapshots)
+		mut got := merge_lsm_runs_indexed(lsm.runs, all_idxs, []int{}, total_e, lsm.snapshots)
+		unsafe { all_idxs.free() }
 		mut exp := law_oracle_merge_linear(lsm.runs, lsm.snapshots)
 		assert got.tombstones_preserved == exp.tombstones_preserved
 		assert got.tombstones_dropped == exp.tombstones_dropped
@@ -750,6 +753,267 @@ fn test_law_lsm_kway_compaction_and_pin_parity() ! {
 	}
 
 	run_lsm_kway_parity_steps(mut lsm, mut rng, mut hist, mut snaps) or {
+		lsm.destroy()
+		return err
+	}
+	lsm.destroy()
+}
+
+fn make_law_prefixed_key(mut rng LawPrng, bucket int) []u8 {
+	sub := rng.next_int(16)
+	s := 'tenant-${bucket:02d}/collection/item-${sub:03d}'
+	mut out := []u8{len: s.len, cap: s.len}
+	for i in 0 .. s.len {
+		out[i] = s[i]
+	}
+	unsafe { s.free() }
+	return out
+}
+
+fn test_law_btree_prefix_v2_matches_v1_oracle() ! {
+	intervals := [1, 4, 16]
+	defer {
+		unsafe { intervals.free() }
+	}
+	for ri in intervals {
+		mut pg1 := pages.open_memory(pages.PagerConfig{
+			page_size:    512
+			max_pages:    256
+			durability:   .memory_only
+			checksum:     .crc32c
+			zero_on_free: true
+		})!
+		mut pg2 := pages.open_memory(pages.PagerConfig{
+			page_size:    512
+			max_pages:    256
+			durability:   .memory_only
+			checksum:     .crc32c
+			zero_on_free: true
+		})!
+		v1_cfg := BPlusTreeConfig{
+			max_key_bytes:   64
+			max_value_bytes: 64
+			max_entries:     512
+			leaf_encoding:   .plain_v1
+		}
+		v2_cfg := BPlusTreeConfig{
+			max_key_bytes:         64
+			max_value_bytes:       64
+			max_entries:           512
+			leaf_encoding:         .prefix_v2
+			leaf_restart_interval: ri
+		}
+		mut bt1 := create_bplus_tree(mut pg1, v1_cfg)!
+		mut bt2 := create_bplus_tree(mut pg2, v2_cfg)!
+		mut rng := LawPrng{
+			state: u64(0xfeedface00000001 + u64(ri) * 97)
+		}
+
+		for step in 0 .. 180 {
+			bucket := rng.next_int(4)
+			kb := make_law_prefixed_key(mut rng, bucket)
+			op := rng.next_int(10)
+			if op < 6 {
+				vb := make_law_val(mut rng, step)
+				bt1.put(mut pg1, kb, vb)!
+				bt2.put(mut pg2, kb, vb)!
+				unsafe { vb.free() }
+			} else if op < 8 {
+				r1 := bt1.remove(mut pg1, kb)!
+				r2 := bt2.remove(mut pg2, kb)!
+				assert r1.removed == r2.removed
+			} else {
+				mut g1 := bt1.get(mut pg1, kb)!
+				mut g2 := bt2.get(mut pg2, kb)!
+				assert g1.is_found() == g2.is_found()
+				if g1.is_found() {
+					assert pages.equal_bytes(g1.value_view(), g2.value_view())
+				}
+				g1.destroy()
+				g2.destroy()
+			}
+			assert bt1.len() == bt2.len()
+			unsafe { kb.free() }
+		}
+
+		// Full ordered range scan differential parity between v1 and v2.
+		mut c1 := bt1.range(mut pg1, unbounded_bound(), unbounded_bound())!
+		mut c2 := bt2.range(mut pg2, unbounded_bound(), unbounded_bound())!
+		mut count := u64(0)
+		for {
+			mut e1, ok1 := c1.next(mut pg1)!
+			mut e2, ok2 := c2.next(mut pg2)!
+			assert ok1 == ok2
+			if !ok1 {
+				break
+			}
+			assert pages.equal_bytes(e1.key_view(), e2.key_view())
+			assert pages.equal_bytes(e1.value_view(), e2.value_view())
+			e1.destroy()
+			e2.destroy()
+			count += 1
+		}
+		assert count == bt1.len()
+		c1.destroy()
+		c2.destroy()
+		bt1.destroy()
+		bt2.destroy()
+		pg1.destroy()
+		pg2.destroy()
+	}
+}
+
+fn assert_leveled_disjoint_levels(l &LsmTree) {
+	for lv in 1 .. l.cfg.max_levels {
+		start := l.level_starts[lv]
+		end := l.level_ends[lv]
+		if end > start {
+			assert l.level_disjoint[lv]
+			for i := start + 1; i < end; i++ {
+				assert compare_bytes_lex(l.runs[i - 1].max_key, l.runs[i].min_key) < 0
+			}
+		}
+	}
+}
+
+fn run_lsm_leveled_bloom_oracle_steps(mut lsm LsmTree, mut rng LawPrng, mut hist []LsmOracleVer, mut snaps []LsmSnapshot) ! {
+	mut cur_seq := u64(0)
+	for round in 0 .. 20 {
+		for _ in 0 .. 18 {
+			kid := rng.next_int(32)
+			mut kb := []u8{len: 5, cap: 5}
+			kb[0] = `k`
+			kb[1] = `_`
+			kb[2] = u8(`0` + (kid / 10))
+			kb[3] = u8(`0` + (kid % 10))
+			kb[4] = u8(`a` + (kid % 3))
+			if rng.next_int(4) == 0 {
+				lsm.delete(kb) or {
+					unsafe { kb.free() }
+					return err
+				}
+				cur_seq += 1
+				hist << LsmOracleVer{
+					key:     clone_bytes(kb)
+					seq:     cur_seq
+					deleted: true
+					val:     []u8{}
+				}
+			} else {
+				vb := make_law_val(mut rng, int(cur_seq))
+				lsm.put(kb, vb) or {
+					unsafe {
+						kb.free()
+						vb.free()
+					}
+					return err
+				}
+				cur_seq += 1
+				hist << LsmOracleVer{
+					key:     clone_bytes(kb)
+					seq:     cur_seq
+					deleted: false
+					val:     clone_bytes(vb)
+				}
+				unsafe { vb.free() }
+			}
+			unsafe { kb.free() }
+			if snaps.len < 24 && rng.next_int(6) == 0 {
+				s := lsm.snapshot()!
+				snaps << s
+			}
+		}
+		_ = lsm.flush_memtable()!
+		// Drain pending leveled compactions and verify strict disjointness at every level >= 1.
+		for {
+			rep := lsm.compact(resources.unlimited_limit())!
+			assert_leveled_disjoint_levels(&lsm)
+			if rep.runs_merged == 0 {
+				break
+			}
+		}
+		// Release some snapshots periodically so tombstones & old versions can be reclaimed.
+		if round % 3 == 2 && snaps.len > 2 {
+			drop_idx := rng.next_int(snaps.len)
+			mut sn := snaps[drop_idx]
+			lsm.release_snapshot(mut sn)!
+			snaps.delete(drop_idx)
+		}
+
+		// Verify live and every active snapshot read across all 32 keys + 4 absent keys!
+		for kid in 0 .. 36 {
+			mut qk := []u8{len: 5, cap: 5}
+			qk[0] = `k`
+			qk[1] = `_`
+			qk[2] = u8(`0` + (kid / 10))
+			qk[3] = u8(`0` + (kid % 10))
+			qk[4] = u8(`a` + (kid % 3))
+			ef, ev := lsm_oracle_get_at(hist, qk, u64(0xffffffffffffffff))
+			mut lr := lsm.get(qk) or {
+				unsafe { qk.free() }
+				return err
+			}
+			assert lr.is_found() == ef
+			if ef {
+				assert pages.equal_bytes(lr.value_view(), ev)
+			}
+			lr.destroy()
+			for si in 0 .. snaps.len {
+				sf, sv := lsm_oracle_get_at(hist, qk, snaps[si].seq())
+				mut sr := lsm.get_at(snaps[si], qk) or {
+					unsafe { qk.free() }
+					return err
+				}
+				assert sr.is_found() == sf
+				if sf {
+					assert pages.equal_bytes(sr.value_view(), sv)
+				}
+				sr.destroy()
+			}
+			unsafe { qk.free() }
+		}
+	}
+	for i in 0 .. snaps.len {
+		mut sn := snaps[i]
+		lsm.release_snapshot(mut sn)!
+	}
+	lsm.close()!
+}
+
+fn test_law_lsm_leveled_and_bloom_mvcc_oracle() ! {
+	mut rng := LawPrng{
+		state: u64(0x9e3779b97f4a7c15)
+	}
+	cfg := LsmConfig{
+		memtable_max_entries:  10
+		memtable_max_bytes:    4096
+		max_key_bytes:         32
+		max_value_bytes:       64
+		max_levels:            4
+		max_snapshots:         32
+		durability:            .memory_only
+		checksum:              .crc32c
+		bloom_policy:          .blocked_64b
+		bloom_bits_per_key:    10
+		compaction_policy:     .leveled
+		l0_compaction_trigger: 2
+		level_base_bytes:      700
+		level_size_multiplier: 3
+		target_run_bytes:      350
+	}
+	mut lsm := open_lsm_memory(cfg)!
+	mut hist := []LsmOracleVer{cap: 512}
+	defer {
+		for i in 0 .. hist.len {
+			hist[i].destroy()
+		}
+		unsafe { hist.free() }
+	}
+	mut snaps := []LsmSnapshot{cap: 32}
+	defer {
+		unsafe { snaps.free() }
+	}
+	run_lsm_leveled_bloom_oracle_steps(mut lsm, mut rng, mut hist, mut snaps) or {
 		lsm.destroy()
 		return err
 	}

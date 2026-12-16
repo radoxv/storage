@@ -419,6 +419,111 @@ fn run_pages_case(mut ctx drift_v.DriftContext, case_id string) ! {
 			bp.unpin(mut pg, h1, false, 0, 10)!
 			bp.unpin(mut pg, h2, false, 0, 10)!
 		}
+		'pool_clock_pro' {
+			lim := int(ctx.when_int(case_id, 'int_limit')!)
+			txt := ctx.when_str(case_id, 'text_arg')!
+			// 1. Unset replacement policy fails closed.
+			bad_cfg := pages.BufferPoolConfig{
+				pool_capacity:      lim
+				dirty_flush_policy: .write_back
+				replacement:        .unset
+			}
+			if _ := bad_cfg.validate() {
+			} else {
+				int_out = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+
+			mut pg := pages.open_memory(mem_pager_cfg(512, 32))!
+			defer {
+				pg.destroy()
+			}
+			id1 := pg.allocate_page(.data_page)!
+			id2 := pg.allocate_page(.data_page)!
+			id3 := pg.allocate_page(.data_page)!
+			mut p1 := pages.new_page(id1, .data_page, 512)!
+			defer {
+				p1.destroy()
+			}
+			tb := bytes_from_text(txt)
+			defer {
+				unsafe { tb.free() }
+			}
+			p1.set_payload(tb, 1)!
+			pg.write_page(&p1)!
+
+			// 2. Pin protection + write-through WAL enforcement under CLOCK-Pro.
+			mut bp := pages.new_buffer_pool(&pg, pages.BufferPoolConfig{
+				pool_capacity:      lim
+				dirty_flush_policy: .write_through
+				replacement:        .clock_pro
+				hash_seed:          hash.HashSeed{
+					k0: 13
+					k1: 17
+				}
+			})!
+			defer {
+				bp.destroy()
+			}
+			h1 := bp.pin(mut pg, id1, 10)!
+			h2 := bp.pin(mut pg, id2, 10)!
+			if _ := bp.pin(mut pg, id3, 10) {
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+			text_out = text_from_bytes(bp.frame_payload_view(h1)!)
+			if _ := bp.unpin(mut pg, h1, true, 20, 5) {
+			} else {
+				int_sec = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+			// Unpin h1 (cold->hot candidate) while keeping h2 pinned; pinning id3 evicts id1 and preserves h2.
+			bp.unpin(mut pg, h1, false, 0, 10)!
+			h3 := bp.pin(mut pg, id3, 10)!
+			bool_out = bp.is_resident(id2) && bp.is_resident(id3) && !bp.is_resident(id1)
+			bp.unpin(mut pg, h3, false, 0, 10)!
+			bp.unpin(mut pg, h2, false, 0, 10)!
+
+			// 3. Scan-resistance dominance: CLOCK-Pro beats Clock on cyclic loop > capacity.
+			for _ in 0 .. 17 {
+				_ = pg.allocate_page(.data_page)!
+			}
+			mut bp_clk := pages.new_buffer_pool(&pg, pages.BufferPoolConfig{
+				pool_capacity:      9
+				dirty_flush_policy: .write_back
+				replacement:        .clock
+				hash_seed:          hash.HashSeed{
+					k0: 21
+					k1: 22
+				}
+			})!
+			defer {
+				bp_clk.destroy()
+			}
+			mut bp_cp := pages.new_buffer_pool(&pg, pages.BufferPoolConfig{
+				pool_capacity:      8
+				dirty_flush_policy: .write_back
+				replacement:        .clock_pro
+				hash_seed:          hash.HashSeed{
+					k0: 21
+					k1: 22
+				}
+			})!
+			defer {
+				bp_cp.destroy()
+			}
+			for step in 0 .. 200 {
+				pid := pages.new_page_id(u64((step % 10) + 1))!
+				hc := bp_clk.pin(mut pg, pid, 100)!
+				bp_clk.unpin(mut pg, hc, false, 0, 100)!
+				hp := bp_cp.pin(mut pg, pid, 100)!
+				bp_cp.unpin(mut pg, hp, false, 0, 100)!
+			}
+			bool_sec = bp_cp.stats().hits > bp_clk.stats().hits
+		}
 		else {
 			return error('unsupported operation: ${op}')
 		}
@@ -468,6 +573,7 @@ fn test_storage_pages_contract() ! {
 		'free-page-map-double-free-rejected',
 		'buffer-pool-pin-prevents-clock-eviction-and-stale-handle',
 		'buffer-pool-all-pinned-and-write-through-wal-checked',
+		'buffer-pool-clock-pro-pin-wal-and-unset-policy',
 	]
 	outcome := drift_v.run_drift_case(drift_v.RunOptions{
 		contract: 'storage-pages'

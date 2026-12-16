@@ -128,9 +128,9 @@ with `make lsan`).
 | :--- | :--- | :--- |
 | [Storage](docs/modules/storage.md) | `import storage` | Transactional KV `Store`, `Transaction`, nested `Savepoint`, fallible `Cursor`, WAL-backed commit |
 | [Journal](docs/modules/journal.md) | `import storage.journal` | Append-only CRC32C `Journal`, `Snapshot`, `ReplayCursor`, retention compaction, `tasks.byteio` export |
-| [Pages](docs/modules/pages.md) | `import storage.pages` | Checksummed `Page`/`PageId`, `Pager` (file, memory, fault injection), Clock `BufferPool`, `FreePageMap`, `crc32c` |
+| [Pages](docs/modules/pages.md) | `import storage.pages` | Checksummed `Page`/`PageId`, `Pager` (file, memory, fault injection), Clock / CLOCK-Pro `BufferPool`, `FreePageMap`, `crc32c` |
 | [WAL](docs/modules/wal.md) | `import storage.wal` | `Wal`, `Lsn`, WAL-before-page enforcement, redo/undo `RecoveryStats`, `CheckpointRecord`, `CommitGroup` |
-| [Index](docs/modules/index.md) | `import storage.index` | Page-backed `BPlusTree` + `RangeCursor`, CRC32C `Manifest`, and budgeted `LsmTree` |
+| [Index](docs/modules/index.md) | `import storage.index` | Page-backed `BPlusTree` (plain v1 / prefix-coded v2) + `RangeCursor`, CRC32C `Manifest`, and `LsmTree` (blocked Bloom v2, full & leveled compaction) |
 | [MVCC](docs/modules/mvcc.md) | `import storage.mvcc` | `Version`, `Snapshot`, `VersionChain`, thread-safe `MvccStore`, and reader-safe `VacuumReport` |
 
 ## Scope & Limits
@@ -149,8 +149,8 @@ with `make lsan`).
 
 Pins live in [`.v-version`](.v-version), [`tools/v-commit`](tools/v-commit),
 [`vlint.toml`](vlint.toml), [`tools/drift/cli-version`](tools/drift/cli-version),
-and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (6 contracts / 60
-cases, all owner-approved). Install dependencies in `~/.vmodules` or as sibling
+and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (6 contracts / 64
+cases). Install dependencies in `~/.vmodules` or as sibling
 checkouts.
 
 ```sh

@@ -78,6 +78,14 @@ pub enum DirtyFlushPolicy {
 	write_through
 }
 
+// ReplacementPolicy selects the BufferPool page replacement algorithm.
+// Zero value .unset fails closed in BufferPoolConfig.validate().
+pub enum ReplacementPolicy {
+	unset
+	clock
+	clock_pro
+}
+
 // FaultKind selects a deterministic fault-injection mode for crash/corruption tests.
 // Zero value .unset fails closed in set_fault(); call clear_fault() to disable faults.
 pub enum FaultKind {

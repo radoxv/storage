@@ -331,7 +331,7 @@ fn run_pool_law_steps(mut pg Pager, mut bp BufferPool, cap int, num_pages int, i
 	}
 }
 
-fn run_pool_law_for_cap(cap int, init_seed u64) ! {
+fn run_pool_law_for_cap(cap int, replacement ReplacementPolicy, init_seed u64) ! {
 	num_pages := cap * 3
 	mut pg := open_memory(law_cfg(512, u64(num_pages + 2)))!
 	defer {
@@ -345,6 +345,7 @@ fn run_pool_law_for_cap(cap int, init_seed u64) ! {
 	mut bp := new_buffer_pool(&pg, BufferPoolConfig{
 		pool_capacity:      cap
 		dirty_flush_policy: policy
+		replacement:        replacement
 		hash_seed:          hash.HashSeed{
 			k0: 0xaa
 			k1: 0xbb
@@ -364,6 +365,81 @@ fn test_law_buffer_pool_oracle_and_pin_protection() ! {
 	mut seed := u64(0x123456789abcdef1)
 	for cap in pool_caps {
 		seed = next_prng(seed)
-		run_pool_law_for_cap(cap, seed)!
+		run_pool_law_for_cap(cap, .clock, seed)!
+		seed = next_prng(seed)
+		run_pool_law_for_cap(cap, .clock_pro, seed)!
 	}
+}
+
+fn test_law_clock_pro_scan_and_loop_dominance_over_clock() ! {
+	total_pages := 128
+	mut pg := open_memory(law_cfg(4096, u64(total_pages + 4)))!
+	defer {
+		pg.destroy()
+	}
+	mut buf := []u8{len: 16, cap: 16}
+	defer {
+		unsafe { buf.free() }
+	}
+	for i in 1 .. total_pages + 1 {
+		pid := pg.allocate_page(.data_page)!
+		mut p := new_page(pid, .data_page, 4096)!
+		buf[0] = u8(i & 0xff)
+		p.set_payload(buf, 1)!
+		pg.write_page(&p)!
+		p.destroy()
+	}
+
+	// Strict equal-total-memory comparison: Clock gets 17 frames (> 16 frames + 16 ghosts).
+	mut bp_c := new_buffer_pool(&pg, BufferPoolConfig{
+		pool_capacity:      17
+		dirty_flush_policy: .write_back
+		replacement:        .clock
+		hash_seed:          hash.HashSeed{
+			k0: 11
+			k1: 22
+		}
+	})!
+	defer {
+		bp_c.destroy()
+	}
+	mut bp_p := new_buffer_pool(&pg, BufferPoolConfig{
+		pool_capacity:      16
+		dirty_flush_policy: .write_back
+		replacement:        .clock_pro
+		hash_seed:          hash.HashSeed{
+			k0: 11
+			k1: 22
+		}
+	})!
+	defer {
+		bp_p.destroy()
+	}
+
+	// Hot working set (10 pages, 70%) + sequential scan over pages 11..128 (30%).
+	mut seed := u64(0xdeadbeefcafebabe)
+	mut scan_pg := u64(11)
+	for _ in 0 .. 4000 {
+		seed = next_prng(seed)
+		target := if (seed % 10) < 7 {
+			(seed / 10) % 10 + 1
+		} else {
+			cur := scan_pg
+			scan_pg += 1
+			if scan_pg > u64(total_pages) {
+				scan_pg = 11
+			}
+			cur
+		}
+		pid := new_page_id(target)!
+		hc := bp_c.pin(mut pg, pid, 100)!
+		vc := bp_c.frame_payload_view(hc)![0]
+		bp_c.unpin(mut pg, hc, false, 0, 100)!
+
+		hp := bp_p.pin(mut pg, pid, 100)!
+		vp := bp_p.frame_payload_view(hp)![0]
+		bp_p.unpin(mut pg, hp, false, 0, 100)!
+		assert vc == vp
+	}
+	assert bp_p.stats().hits > bp_c.stats().hits
 }
