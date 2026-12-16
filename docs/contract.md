@@ -6,9 +6,9 @@ contracts (pins in `tools/drift/cli-version` and `tools/drift/revision`).
 approved contracts. `.drift/config.toml` and all 6 contracts are owner-approved
 and verified via `make drift-gate`.
 
-## Contract Plan (6 Modules / 60 Cases)
+## Contract Plan (6 Modules / 64 Cases)
 
-All 6 contracts (10 cases each) use the typed `storage-api@1` profile
+All 6 contracts use the typed `storage-api@1` profile
 (`.drift/profiles/storage-api@1.toml`), where:
 - Every case has explicit `when.*` inputs and its exact scenario and slot
   mapping documented in the registry below (DRIFT 0.3 canonical TOML forbids
@@ -24,12 +24,12 @@ All 6 contracts (10 cases each) use the typed `storage-api@1` profile
 |---|---|---|---:|
 | `.drift/contracts/storage-core.toml` | `storage` | `*.v` | 10 |
 | `.drift/contracts/storage-journal.toml` | `storage.journal` | `journal/*.v` | 10 |
-| `.drift/contracts/storage-pages.toml` | `storage.pages` | `pages/*.v` | 10 |
+| `.drift/contracts/storage-pages.toml` | `storage.pages` | `pages/*.v` | 11 |
 | `.drift/contracts/storage-wal.toml` | `storage.wal` | `wal/*.v` | 10 |
-| `.drift/contracts/storage-index.toml` | `storage.index` | `index/*.v` | 10 |
+| `.drift/contracts/storage-index.toml` | `storage.index` | `index/*.v` | 13 |
 | `.drift/contracts/storage-mvcc.toml` | `storage.mvcc` | `mvcc/*.v` | 10 |
 
-## Case Scenario & Slot Mapping Registry (60 Cases)
+## Case Scenario & Slot Mapping Registry (64 Cases)
 
 ### `storage-pages`
 
@@ -43,6 +43,7 @@ All 6 contracts (10 cases each) use the typed `storage-api@1` profile
 - **`free-page-map-double-free-rejected`:** `FreePageMap(when.int_limit = 4)` allocates 1, releases 1, releases 1 again -> fails `40210` (`.conflict`) preserving `int_output = 0` allocated and `int_secondary = 4` free.
 - **`buffer-pool-pin-prevents-clock-eviction-and-stale-handle`:** `BufferPool(cap = when.int_limit = 2)` pins page 1 (kept pinned) and page 2 (unpinned via `FrameHandle`); pinning page 3 evicts page 2 (`int_output = 1` eviction, `int_secondary = 2` resident, `bool_output = is_resident(1) == true`, `bool_secondary = is_resident(2) == false`), and reusing evicted page 2's stale `FrameHandle` fails `40208` (`.invalid_input`).
 - **`buffer-pool-all-pinned-and-write-through-wal-checked`:** `BufferPool(cap = when.int_limit = 2, .write_through)` pins pages 1 (`when.text_arg = "pinned_p1"`) and 2 (both pinned); pinning page 3 fails `40207` (`.unavailable`) leaving `int_output = 2` pinned and page 1 payload intact (`text_output = "pinned_p1"`); dirty `.write_through` `unpin` with `new_lsn > durable_wal_lsn` fails `40213` (`bool_output = true`).
+- **`buffer-pool-clock-pro-pin-wal-and-unset-policy`:** `BufferPoolConfig` with `replacement: .unset` fails `int_output = 40201`; `BufferPool(cap = when.int_limit = 2, .write_through, .clock_pro)` rejects pinning page 3 while all frames are pinned (`40207`, `.unavailable`, preserving `text_output = "cp_p1"`), rejects dirty `.write_through` unpin above `durable_wal_lsn` (`int_secondary = 40213`), evicts an unpinned frame while keeping the remaining pinned frame resident (`bool_output = true`), and achieves strictly higher hit count than Clock on a cyclic scan trace at equal memory (`bool_secondary = true`).
 
 ### `storage-journal`
 
@@ -82,6 +83,9 @@ All 6 contracts (10 cases each) use the typed `storage-api@1` profile
 - **`lsm-tombstone-hides-older-run-and-merges-runs`:** put `when.text_arg = "a" -> "1"`, flush run 1, delete `"a"`, flush run 2; live `get("a")` absent (`bool_output = false`); compact merges `int_output = runs_merged (2)` runs down to `int_secondary = run_count (1)` while preserving tombstone for an active older snapshot (`bool_secondary = true`).
 - **`lsm-snapshot-preserved-across-overwrite-delete-and-compact`:** put `when.text_arg = "x" -> when.text_extra ("v1")`, pin `snap`, overwrite `"v2"`, delete `"x"`, flush and compact (`int_output = runs_merged >= 2`) -> `get_at(snap, "x")` returns `text_output = "v1"` while live `get("x")` is absent (`bool_output = false`).
 - **`lsm-compaction-budget-exceeded-rejected-atomically`:** with 2 flushed runs, `compact(finite_limit(when.int_limit = 1))` fails `40408` (`.limit_exceeded`) atomically leaving `int_output = run_count (2)` and all keys readable (`bool_output = true`).
+- **`lsm-blocked-bloom-v2-zero-fn-tombstone-and-unset-rejected`:** `LsmConfig` with `bloom_policy: .unset` fails `40401` (`.invalid_input`); with `BloomPolicy.blocked_64b` (`when.int_input = 10` bpk), tombstone for `when.text_arg ("alpha")` shadows older `"v1"` live (`bool_output = false`) while `get_at(snap)` reads `text_output = "v1"`, all 16 present keys suffer `int_output = 0` false negatives, and absent probes record `bloom_bytes > 0 && bloom_rejects > 0` (`bool_secondary = true`).
+- **`btree-prefix-v2-restart-seek-compat-and-corrupt-rejected`:** `LeafEncoding.prefix_v2` with `leaf_restart_interval = 0` fails `int_output = 40401`; inserting `when.int_limit = 60` shared-prefix keys with `restart_interval = when.int_input (8)` allocates strictly fewer pages than v1 with exact lookup parity (`bool_output = true`), yields `int_secondary = 60` rows via `RangeCursor`, reopens v1 trees under v2 config (`bool_secondary = true`), and rejects a corrupted v2 leaf page with `40406` (`.corrupt`).
+- **`lsm-leveled-compaction-tombstone-safety-and-budget-rejected`:** invalid `.leveled` config (`target_run_bytes: 0`) fails `int_output = 40401`; under `.leveled` compaction with runs in L2, deleting `when.text_arg ("k00")` in L0 rejects tiny finite budget `when.int_limit (1)` with `40408` (`.limit_exceeded`), and draining L0->L1 preserves the tombstone against uncompacted L2 (`bool_secondary = true`) so `"k00"` remains deleted (`bool_output = false`).
 
 ### `storage-mvcc`
 

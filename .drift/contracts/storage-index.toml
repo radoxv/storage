@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "storage-index"
-intent = "Verify CoW page-backed BPlusTree duplicate rejection, ordered key/value lazy RangeCursor scans across splits and fresh-pager reopen, interrupted-split atomicity, corrupt page detection, SMNF Manifest atomic monotonic version switching with table-list integrity, and directory/memory LsmTree tombstone/snapshot preservation under budgeted compaction in storage.index."
+intent = "Verify CoW page-backed BPlusTree (plain v1 and prefix-coded v2 with restart points) duplicate rejection, ordered key/value lazy RangeCursor scans across splits and fresh-pager reopen, interrupted-split atomicity, corrupt page detection, SMNF Manifest atomic monotonic version switching with table-list integrity, and directory/memory LsmTree (LSST v1/v2 blocked Bloom filters, full and overlap-aware leveled compaction) tombstone/snapshot preservation under budgeted compaction in storage.index."
 
 [use]
 profile = "storage-api@1"
@@ -117,6 +117,48 @@ then.error_code = "40408"
 then.category = "limit_exceeded"
 then.int_output = 2
 then.bool_output = true
+
+[cases.lsm-blocked-bloom-v2-zero-fn-tombstone-and-unset-rejected]
+at = ["unit"]
+writes = []
+when.operation = "lsm_bloom_v2"
+when.int_input = 10
+when.text_arg = "alpha"
+when.text_extra = "v1"
+then.ok = false
+then.error_code = "40401"
+then.category = "invalid_input"
+then.text_output = "v1"
+then.bool_output = false
+then.bool_secondary = true
+then.int_output = 0
+
+[cases.btree-prefix-v2-restart-seek-compat-and-corrupt-rejected]
+at = ["unit"]
+writes = []
+when.operation = "btree_prefix_v2"
+when.int_input = 8
+when.int_limit = 60
+then.ok = false
+then.error_code = "40406"
+then.category = "corrupt"
+then.int_output = 40401
+then.int_secondary = 60
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.lsm-leveled-compaction-tombstone-safety-and-budget-rejected]
+at = ["unit"]
+writes = []
+when.operation = "lsm_leveled_compact"
+when.int_limit = 1
+when.text_arg = "k00"
+then.ok = false
+then.error_code = "40408"
+then.category = "limit_exceeded"
+then.int_output = 40401
+then.bool_output = false
+then.bool_secondary = true
 
 [approval]
 behavior_ref = "dr2b:d4eb183b022a"

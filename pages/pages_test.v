@@ -5,6 +5,7 @@ import codec
 import collections.hash
 import memory
 import os
+import sync
 
 fn mem_cfg(page_size int, max_pages u64, cs codec.ChecksumPolicy, zero_on_free bool) PagerConfig {
 	return PagerConfig{
@@ -742,4 +743,416 @@ fn test_corrupt_u32_payload_len_no_negative_narrowing() ! {
 	} else {
 		assert_err_code(err, err_corrupt_page, .corrupt)
 	}
+}
+
+fn test_buffer_pool_clock_pro_unset_rejected() ! {
+	mut pg := open_memory(mem_cfg(512, 4, .crc32c, true))!
+	defer {
+		pg.destroy()
+	}
+	cfg := BufferPoolConfig{
+		pool_capacity:      2
+		dirty_flush_policy: .write_back
+		replacement:        .unset
+	}
+	if _ := cfg.validate() {
+		assert false
+	} else {
+		assert_err_code(err, err_invalid_config, .invalid_input)
+	}
+	if _ := new_buffer_pool(&pg, cfg) {
+		assert false
+	} else {
+		assert_err_code(err, err_invalid_config, .invalid_input)
+	}
+}
+
+fn run_clock_pro_pin_wal_checks(mut pg Pager) ! {
+	mut ids := []PageId{cap: 6}
+	defer {
+		unsafe { ids.free() }
+	}
+	mut d_init := [u8(`a`), `0`]
+	defer {
+		unsafe { d_init.free() }
+	}
+	for i in 0 .. 6 {
+		pid := pg.allocate_page(.data_page)!
+		mut p := new_page(pid, .data_page, 512)!
+		d_init[0] = u8(`a` + i)
+		d_init[1] = u8(`0` + i)
+		p.set_payload(d_init, 1)!
+		pg.write_page(&p)!
+		p.destroy()
+		ids << pid
+	}
+
+	// Capacity = 1 boundary + write-through WAL enforcement + atomicity on WAL violation.
+	mut bp1 := new_buffer_pool(&pg, BufferPoolConfig{
+		pool_capacity:      1
+		dirty_flush_policy: .write_through
+		replacement:        .clock_pro
+		hash_seed:          hash.HashSeed{
+			k0: 5
+			k1: 6
+		}
+	})!
+	defer {
+		bp1.destroy()
+	}
+	assert bp1.replacement_policy() == .clock_pro
+	h0 := bp1.pin(mut pg, ids[0], 10)!
+	// All frames pinned -> err_pool_pinned.
+	if _ := bp1.pin(mut pg, ids[1], 10) {
+		assert false
+	} else {
+		assert_err_code(err, err_pool_pinned, .unavailable)
+	}
+	d_wt := [u8(`w`), `t`]
+	defer {
+		unsafe { d_wt.free() }
+	}
+	bp1.write_frame_payload(h0, d_wt, 20)!
+	// Write-through dirty unpin with LSN > durable_wal_lsn fails atomically without dropping pin.
+	if _ := bp1.unpin(mut pg, h0, true, 20, 10) {
+		assert false
+	} else {
+		assert_err_code(err, err_wal_order_violation, .conflict)
+	}
+	assert bp1.stats().pinned_frames == 1
+	bp1.unpin(mut pg, h0, true, 20, 20)!
+	assert bp1.stats().flushes == 1
+
+	// Capacity = 2: promote ids[0] to HOT, keep ids[1] as COLD and PINNED; pinning ids[2]
+	// must demote & evict unpinned HOT ids[0] instead of returning err_pool_pinned!
+	mut bp2 := new_buffer_pool(&pg, BufferPoolConfig{
+		pool_capacity:      2
+		dirty_flush_policy: .write_back
+		replacement:        .clock_pro
+		hash_seed:          hash.HashSeed{
+			k0: 9
+			k1: 10
+		}
+	})!
+	defer {
+		bp2.destroy()
+	}
+	ha := bp2.pin(mut pg, ids[0], 100)!
+	bp2.unpin(mut pg, ha, false, 0, 100)!
+	ha2 := bp2.pin(mut pg, ids[0], 100)!
+	bp2.unpin(mut pg, ha2, false, 0, 100)!
+	hb := bp2.pin(mut pg, ids[1], 100)!
+	hc := bp2.pin(mut pg, ids[2], 100)!
+	assert bp2.is_resident(ids[1])
+	assert bp2.is_resident(ids[2])
+	assert !bp2.is_resident(ids[0])
+	d_dir := [u8(`d`), `5`]
+	defer {
+		unsafe { d_dir.free() }
+	}
+	bp2.write_frame_payload(hc, d_dir, 50)!
+	bp2.unpin(mut pg, hc, true, 50, 100)!
+	if _ := bp2.pin(mut pg, ids[3], 20) {
+		assert false
+	} else {
+		assert_err_code(err, err_wal_order_violation, .conflict)
+	}
+	assert bp2.is_resident(ids[2])
+	assert !bp2.is_resident(ids[3])
+	assert bp2.stats().dirty_frames == 1
+
+	hd := bp2.pin(mut pg, ids[3], 50)!
+	assert !bp2.is_resident(ids[2])
+	assert bp2.is_resident(ids[3])
+	bp2.invalidate(ids[2])!
+	bp2.unpin(mut pg, hd, false, 0, 50)!
+	bp2.unpin(mut pg, hb, false, 0, 50)!
+	bp2.destroy()
+	bp2.destroy()
+}
+
+fn test_buffer_pool_clock_pro_policy_pin_wal_and_invalidation() ! {
+	mut pg := open_memory(mem_cfg(512, 12, .crc32c, true))!
+	defer {
+		pg.destroy()
+	}
+	run_clock_pro_pin_wal_checks(mut pg)!
+}
+
+struct ClockProThreadArg {
+	seed      u64
+	shared_mu &sync.Mutex = unsafe { nil }
+	shared_pg &Pager      = unsafe { nil }
+	shared_bp &BufferPool = unsafe { nil }
+}
+
+fn clock_pro_worker(arg ClockProThreadArg) bool {
+	mut pg := open_memory(mem_cfg(512, 16, .crc32c, false)) or {
+		errors.destroy_error(err)
+		return false
+	}
+	defer {
+		pg.destroy()
+	}
+	for i in 0 .. 10 {
+		pid := pg.allocate_page(.data_page) or {
+			errors.destroy_error(err)
+			return false
+		}
+		mut p := new_page(pid, .data_page, 512) or {
+			errors.destroy_error(err)
+			return false
+		}
+		d := [u8(i), u8(arg.seed & 0xff)]
+		p.set_payload(d, 1) or {
+			unsafe { d.free() }
+			p.destroy()
+			errors.destroy_error(err)
+			return false
+		}
+		unsafe { d.free() }
+		pg.write_page(&p) or {
+			p.destroy()
+			errors.destroy_error(err)
+			return false
+		}
+		p.destroy()
+	}
+	mut bp := new_buffer_pool(&pg, BufferPoolConfig{
+		pool_capacity:      4
+		dirty_flush_policy: .write_back
+		replacement:        .clock_pro
+		hash_seed:          hash.HashSeed{
+			k0: arg.seed
+			k1: arg.seed ^ 0x55
+		}
+	}) or {
+		errors.destroy_error(err)
+		return false
+	}
+	defer {
+		bp.destroy()
+	}
+	mut s := arg.seed
+	for _ in 0 .. 80 {
+		s = s * u64(6364136223846793005) + u64(1442695040888963407)
+		pid := new_page_id((s >> 33) % 10 + 1) or {
+			errors.destroy_error(err)
+			return false
+		}
+		h := bp.pin(mut pg, pid, 100) or {
+			errors.destroy_error(err)
+			return false
+		}
+		_ = bp.frame_payload_view(h) or {
+			errors.destroy_error(err)
+			return false
+		}
+		bp.unpin(mut pg, h, false, 0, 100) or {
+			errors.destroy_error(err)
+			return false
+		}
+	}
+
+	mut mu := unsafe { arg.shared_mu }
+	mut spg := unsafe { arg.shared_pg }
+	mut sbp := unsafe { arg.shared_bp }
+	for _ in 0 .. 40 {
+		s = s * u64(6364136223846793005) + u64(1442695040888963407)
+		pid := new_page_id((s >> 33) % 8 + 1) or {
+			errors.destroy_error(err)
+			return false
+		}
+		mu.lock()
+		h := sbp.pin(mut spg, pid, 100) or {
+			mu.unlock()
+			errors.destroy_error(err)
+			return false
+		}
+		_ = sbp.frame_payload_view(h) or {
+			mu.unlock()
+			errors.destroy_error(err)
+			return false
+		}
+		sbp.unpin(mut spg, h, false, 0, 100) or {
+			mu.unlock()
+			errors.destroy_error(err)
+			return false
+		}
+		mu.unlock()
+	}
+	return true
+}
+
+fn run_clock_pro_tsan_workers(mut mu sync.Mutex, mut shared_pg Pager, mut shared_bp BufferPool) {
+	t0 := spawn clock_pro_worker(ClockProThreadArg{
+		seed:      1337
+		shared_mu: &mu
+		shared_pg: &shared_pg
+		shared_bp: &shared_bp
+	})
+	t1 := spawn clock_pro_worker(ClockProThreadArg{
+		seed:      2674
+		shared_mu: &mu
+		shared_pg: &shared_pg
+		shared_bp: &shared_bp
+	})
+	t2 := spawn clock_pro_worker(ClockProThreadArg{
+		seed:      4011
+		shared_mu: &mu
+		shared_pg: &shared_pg
+		shared_bp: &shared_bp
+	})
+	t3 := spawn clock_pro_worker(ClockProThreadArg{
+		seed:      5348
+		shared_mu: &mu
+		shared_pg: &shared_pg
+		shared_bp: &shared_bp
+	})
+	assert t0.wait()
+	assert t1.wait()
+	assert t2.wait()
+	assert t3.wait()
+}
+
+fn test_buffer_pool_clock_pro_concurrent_tsan() ! {
+	mut shared_pg := open_memory(mem_cfg(512, 12, .crc32c, false))!
+	defer {
+		shared_pg.destroy()
+	}
+	mut d_sh := [u8(0)]
+	defer {
+		unsafe { d_sh.free() }
+	}
+	for i in 0 .. 8 {
+		pid := shared_pg.allocate_page(.data_page)!
+		mut p := new_page(pid, .data_page, 512)!
+		d_sh[0] = u8(i)
+		p.set_payload(d_sh, 1)!
+		shared_pg.write_page(&p)!
+		p.destroy()
+	}
+	mut shared_bp := new_buffer_pool(&shared_pg, BufferPoolConfig{
+		pool_capacity:      4
+		dirty_flush_policy: .write_back
+		replacement:        .clock_pro
+		hash_seed:          hash.HashSeed{
+			k0: 42
+			k1: 99
+		}
+	})!
+	defer {
+		shared_bp.destroy()
+	}
+	mut mu := sync.new_mutex()
+	defer {
+		mu.destroy()
+		unsafe { free(mu) }
+	}
+	run_clock_pro_tsan_workers(mut mu, mut shared_pg, mut shared_bp)
+	assert shared_bp.stats().pinned_frames == 0
+}
+
+fn test_buffer_pool_clock_pro_failed_miss_bit_exact_state_rollback() ! {
+	mut pg := open_memory(mem_cfg(512, 8, .crc32c, false))!
+	defer {
+		pg.destroy()
+	}
+	id_a := pg.allocate_page(.data_page)!
+	id_b := pg.allocate_page(.data_page)!
+	id_c := pg.allocate_page(.data_page)!
+	id_d := pg.allocate_page(.data_page)!
+	mut d_init := [u8(`v`), `0`]
+	defer {
+		unsafe { d_init.free() }
+	}
+	for pid in [id_a, id_b, id_c, id_d] {
+		mut p := new_page(pid, .data_page, 512)!
+		d_init[1] = u8(`0` + int(pid.raw()))
+		p.set_payload(d_init, 1)!
+		pg.write_page(&p)!
+		p.destroy()
+	}
+
+	cfg := BufferPoolConfig{
+		pool_capacity:      2
+		dirty_flush_policy: .write_back
+		replacement:        .clock_pro
+		hash_seed:          hash.HashSeed{
+			k0: 31
+			k1: 37
+		}
+	}
+	mut bp_clean := new_buffer_pool(&pg, cfg)!
+	defer {
+		bp_clean.destroy()
+	}
+	mut bp_fail := new_buffer_pool(&pg, cfg)!
+	defer {
+		bp_fail.destroy()
+	}
+
+	// Put both pools in identical state: cold A (referenced), cold B (dirty at LSN 50).
+	d_dirty := [u8(`d`), `b`]
+	defer {
+		unsafe { d_dirty.free() }
+	}
+	for i in 0 .. 2 {
+		if i == 0 {
+			ha := bp_clean.pin(mut pg, id_a, 100)!
+			bp_clean.unpin(mut pg, ha, false, 0, 100)!
+			ha2 := bp_clean.pin(mut pg, id_a, 100)!
+			bp_clean.unpin(mut pg, ha2, false, 0, 100)!
+			hb := bp_clean.pin(mut pg, id_b, 100)!
+			bp_clean.write_frame_payload(hb, d_dirty, 50)!
+			bp_clean.unpin(mut pg, hb, true, 50, 100)!
+		} else {
+			ha := bp_fail.pin(mut pg, id_a, 100)!
+			bp_fail.unpin(mut pg, ha, false, 0, 100)!
+			ha2 := bp_fail.pin(mut pg, id_a, 100)!
+			bp_fail.unpin(mut pg, ha2, false, 0, 100)!
+			hb := bp_fail.pin(mut pg, id_b, 100)!
+			bp_fail.write_frame_payload(hb, d_dirty, 50)!
+			bp_fail.unpin(mut pg, hb, true, 50, 100)!
+		}
+	}
+
+	// Trigger WAL violation on bp_fail when missing C at durable_wal_lsn = 10 < 50.
+	if _ := bp_fail.pin(mut pg, id_c, 10) {
+		assert false
+	} else {
+		assert_err_code(err, err_wal_order_violation, .conflict)
+	}
+
+	// Verify bit-exact CLOCK-Pro internal state parity after rollback!
+	assert bp_fail.cp.hand_hot == bp_clean.cp.hand_hot
+	assert bp_fail.cp.hand_cold == bp_clean.cp.hand_cold
+	assert bp_fail.cp.hot_count == bp_clean.cp.hot_count
+	assert bp_fail.cp.cold_resident == bp_clean.cp.cold_resident
+	assert bp_fail.cp.ghost_count == bp_clean.cp.ghost_count
+	for i in 0 .. bp_clean.cp.nodes.len {
+		assert bp_fail.cp.nodes[i].status == bp_clean.cp.nodes[i].status
+		assert bp_fail.cp.nodes[i].ref_bit == bp_clean.cp.nodes[i].ref_bit
+		assert bp_fail.cp.nodes[i].in_test == bp_clean.cp.nodes[i].in_test
+	}
+
+	// Identical subsequent operations must select identical victims.
+	hc1 := bp_clean.pin(mut pg, id_c, 100)!
+	bp_clean.unpin(mut pg, hc1, false, 0, 100)!
+	hc2 := bp_fail.pin(mut pg, id_c, 100)!
+	bp_fail.unpin(mut pg, hc2, false, 0, 100)!
+	assert bp_clean.is_resident(id_a) == bp_fail.is_resident(id_a)
+	assert bp_clean.is_resident(id_b) == bp_fail.is_resident(id_b)
+	assert bp_clean.is_resident(id_c) == bp_fail.is_resident(id_c)
+
+	// Stress backward-shift deletion in PoolSlotMap over 300 eviction/invalidate cycles.
+	for step in 0 .. 300 {
+		pid := new_page_id(u64((step % 4) + 1))!
+		h := bp_clean.pin(mut pg, pid, 100)!
+		bp_clean.unpin(mut pg, h, false, 0, 100)!
+		if step % 11 == 0 {
+			bp_clean.invalidate(pid)!
+		}
+	}
+	assert bp_clean.stats().resident <= 2
 }

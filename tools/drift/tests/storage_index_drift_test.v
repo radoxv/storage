@@ -674,6 +674,343 @@ fn run_index_case(mut ctx drift_v.DriftContext, case_id string) ! {
 			r1.destroy()
 			r2.destroy()
 		}
+		'lsm_bloom_v2' {
+			bpk := int(ctx.when_int(case_id, 'int_input')!)
+			k_str := ctx.when_str(case_id, 'text_arg')!
+			v1_str := ctx.when_str(case_id, 'text_extra')!
+			// 1. Unset bloom policy fails closed.
+			bad_cfg := index.LsmConfig{
+				memtable_max_entries: 8
+				memtable_max_bytes:   2048
+				max_key_bytes:        64
+				max_value_bytes:      64
+				max_levels:           4
+				max_snapshots:        4
+				durability:           .memory_only
+				checksum:             .crc32c
+				bloom_policy:         .unset
+			}
+			if _ := index.open_lsm_memory(bad_cfg) {
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+
+			mut lsm := index.open_lsm_memory(index.LsmConfig{
+				memtable_max_entries: 32
+				memtable_max_bytes:   8192
+				max_key_bytes:        64
+				max_value_bytes:      64
+				max_levels:           4
+				max_snapshots:        4
+				durability:           .memory_only
+				checksum:             .crc32c
+				bloom_policy:         .blocked_64b
+				bloom_bits_per_key:   bpk
+			})!
+			defer {
+				lsm.destroy()
+			}
+			kb := bytes_from_text(k_str)
+			v1 := bytes_from_text(v1_str)
+			defer {
+				unsafe {
+					kb.free()
+					v1.free()
+				}
+			}
+			lsm.put(kb, v1)!
+			mut pk := [u8(`p`), `_`, `0`, `0`]
+			mut pv := [u8(`v`), `a`, `l`]
+			defer {
+				unsafe {
+					pk.free()
+					pv.free()
+				}
+			}
+			for i in 0 .. 16 {
+				pk[2] = u8(`0` + (i / 10))
+				pk[3] = u8(`0` + (i % 10))
+				lsm.put(pk, pv)!
+			}
+			_ = lsm.flush_memtable()!
+			mut snap := lsm.snapshot()!
+
+			// Tombstone in newer Bloom-indexed run must shadow older run (0 FN on tombstones!).
+			lsm.delete(kb)!
+			_ = lsm.flush_memtable()!
+
+			mut live_r := lsm.get(kb)!
+			bool_out = live_r.is_found()
+			live_r.destroy()
+
+			mut snap_r := lsm.get_at(snap, kb)!
+			text_out = text_from_bytes(snap_r.value_view())
+			snap_r.destroy()
+
+			// Verify 0 false negatives across all 16 present keys.
+			mut fn_cnt := i64(0)
+			for i in 0 .. 16 {
+				pk[2] = u8(`0` + (i / 10))
+				pk[3] = u8(`0` + (i % 10))
+				mut r := lsm.get(pk)!
+				if !r.is_found() {
+					fn_cnt += 1
+				}
+				r.destroy()
+			}
+			int_out = fn_cnt
+
+			// Probe 64 absent keys inside [alpha .. p_15] to confirm Bloom rejects misses.
+			mut mk := [u8(`m`), `_`, `0`, `0`]
+			defer {
+				unsafe { mk.free() }
+			}
+			for i in 0 .. 64 {
+				mk[2] = u8(`0` + (i / 10))
+				mk[3] = u8(`0` + (i % 10))
+				mut mr := lsm.get(mk)!
+				mr.destroy()
+			}
+			st := lsm.stats()
+			bool_sec = st.bloom_bytes > 0 && st.bloom_rejects > 0
+			lsm.release_snapshot(mut snap)!
+		}
+		'btree_prefix_v2' {
+			ri := int(ctx.when_int(case_id, 'int_input')!)
+			lim := int(ctx.when_int(case_id, 'int_limit')!)
+			bad_cfg := index.BPlusTreeConfig{
+				max_key_bytes:         128
+				max_value_bytes:       64
+				max_entries:           256
+				leaf_encoding:         .prefix_v2
+				leaf_restart_interval: 0
+			}
+			if _ := bad_cfg.validate() {
+			} else {
+				int_out = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+
+			mut pg1 := pages.open_memory(mem_pager_cfg(1024, 128))!
+			defer {
+				pg1.destroy()
+			}
+			mut pg2 := pages.open_memory(mem_pager_cfg(1024, 128))!
+			defer {
+				pg2.destroy()
+			}
+			v1_c := index.BPlusTreeConfig{
+				max_key_bytes:   128
+				max_value_bytes: 64
+				max_entries:     256
+				leaf_encoding:   .plain_v1
+			}
+			v2_c := index.BPlusTreeConfig{
+				max_key_bytes:         128
+				max_value_bytes:       64
+				max_entries:           256
+				leaf_encoding:         .prefix_v2
+				leaf_restart_interval: ri
+			}
+			mut bt1 := index.create_bplus_tree(mut pg1, v1_c)!
+			defer {
+				bt1.destroy()
+			}
+			mut bt2 := index.create_bplus_tree(mut pg2, v2_c)!
+			defer {
+				bt2.destroy()
+			}
+			mut kb := bytes_from_text('https://example.org/v1/tenants/t00/item-000')
+			mut vb := bytes_from_text('payload-00')
+			defer {
+				unsafe {
+					kb.free()
+					vb.free()
+				}
+			}
+			for i in 0 .. lim {
+				kb[33] = u8(`0` + ((i / 20) % 10))
+				kb[40] = u8(`0` + ((i / 100) % 10))
+				kb[41] = u8(`0` + ((i / 10) % 10))
+				kb[42] = u8(`0` + (i % 10))
+				vb[8] = u8(`0` + ((i / 10) % 10))
+				vb[9] = u8(`0` + (i % 10))
+				bt1.put(mut pg1, kb, vb)!
+				bt2.put(mut pg2, kb, vb)!
+			}
+			mut all_match := pg2.stats().allocated_pages < pg1.stats().allocated_pages
+			for i in 0 .. lim {
+				kb[33] = u8(`0` + ((i / 20) % 10))
+				kb[40] = u8(`0` + ((i / 100) % 10))
+				kb[41] = u8(`0` + ((i / 10) % 10))
+				kb[42] = u8(`0` + (i % 10))
+				mut g1 := bt1.get(mut pg1, kb)!
+				mut g2 := bt2.get(mut pg2, kb)!
+				if !g1.is_found() || !g2.is_found()
+					|| !pages.equal_bytes(g1.value_view(), g2.value_view()) {
+					all_match = false
+				}
+				g1.destroy()
+				g2.destroy()
+			}
+			bool_out = all_match
+
+			// Count v2 range scan entries.
+			mut cur := bt2.range(mut pg2, index.unbounded_bound(), index.unbounded_bound())!
+			defer {
+				cur.destroy()
+			}
+			mut scanned := i64(0)
+			for {
+				mut row, has_next := cur.next(mut pg2)!
+				if !has_next {
+					break
+				}
+				scanned += 1
+				row.destroy()
+			}
+			int_sec = scanned
+
+			// Backward-compatible reopen of v1 tree under v2 config.
+			mut bt1_re := index.open_bplus_tree(mut pg1, bt1.meta_page_id(), v2_c)!
+			defer {
+				bt1_re.destroy()
+			}
+			mut gre := bt1_re.get(mut pg1, kb)!
+			bool_sec = gre.is_found()
+			gre.destroy()
+
+			// Corrupt v2 leaf page payload on fresh pager reopen fails closed with err_corrupt_index.
+			raw_sz := int(pg2.raw_size_bytes())
+			mut raw := []u8{len: raw_sz, cap: raw_sz}
+			defer {
+				unsafe { raw.free() }
+			}
+			_ = pg2.copy_raw_bytes_into(mut raw)!
+			leaf_off := int(bt2.root_page_id().raw() - 1) * 1024 + pages.page_header_bytes + 4
+			raw[leaf_off] ^= 0xff
+			mut pg2_bad := pages.open_memory_from_bytes(raw, mem_pager_cfg(1024, 128))!
+			defer {
+				pg2_bad.destroy()
+			}
+			mut bt2_bad := index.open_bplus_tree(mut pg2_bad, bt2.meta_page_id(), v2_c)!
+			defer {
+				bt2_bad.destroy()
+			}
+			if mut bad_r := bt2_bad.get(mut pg2_bad, kb) {
+				bad_r.destroy()
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+		}
+		'lsm_leveled_compact' {
+			lim := u64(ctx.when_int(case_id, 'int_limit')!)
+			tkey_str := ctx.when_str(case_id, 'text_arg')!
+			bad_cfg := index.LsmConfig{
+				memtable_max_entries:  8
+				memtable_max_bytes:    2048
+				max_key_bytes:         64
+				max_value_bytes:       64
+				max_levels:            3
+				max_snapshots:         4
+				durability:            .memory_only
+				checksum:              .crc32c
+				compaction_policy:     .leveled
+				l0_compaction_trigger: 2
+				level_base_bytes:      600
+				level_size_multiplier: 4
+				target_run_bytes:      0
+			}
+			if _ := bad_cfg.validate() {
+			} else {
+				int_out = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+
+			mut lsm := index.open_lsm_memory(index.LsmConfig{
+				memtable_max_entries:  8
+				memtable_max_bytes:    4096
+				max_key_bytes:         64
+				max_value_bytes:       64
+				max_levels:            3
+				max_snapshots:         4
+				durability:            .memory_only
+				checksum:              .crc32c
+				bloom_policy:          .blocked_64b
+				bloom_bits_per_key:    10
+				compaction_policy:     .leveled
+				l0_compaction_trigger: 2
+				level_base_bytes:      600
+				level_size_multiplier: 4
+				target_run_bytes:      300
+			})!
+			defer {
+				lsm.destroy()
+			}
+			mut kb := [u8(`k`), `0`, `0`]
+			mut vb := bytes_from_text('val_payload_01234567')
+			defer {
+				unsafe {
+					kb.free()
+					vb.free()
+				}
+			}
+			for i in 0 .. 24 {
+				kb[1] = u8(`0` + (i / 10))
+				kb[2] = u8(`0` + (i % 10))
+				lsm.put(kb, vb)!
+			}
+			_ = lsm.flush_memtable()!
+			for {
+				rep := lsm.compact(resources.unlimited_limit())!
+				if rep.runs_merged == 0 {
+					break
+				}
+			}
+
+			// Delete tkey_str in L0 + flush disjoint key so L0->L1 triggers while L2 stays uncompacted!
+			tk := bytes_from_text(tkey_str)
+			k_hi := bytes_from_text('k99')
+			defer {
+				unsafe {
+					tk.free()
+					k_hi.free()
+				}
+			}
+			lsm.delete(tk)!
+			_ = lsm.flush_memtable()!
+			lsm.put(k_hi, vb)!
+			_ = lsm.flush_memtable()!
+
+			// Tiny budget fails atomically with err_budget_exceeded.
+			if _ := lsm.compact(resources.finite_limit(lim)) {
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+
+			// Drain leveled compaction: tombstone MUST be preserved against uncompacted L2 (no resurrection!).
+			mut preserved := u64(0)
+			for {
+				rep := lsm.compact(resources.unlimited_limit())!
+				preserved += rep.tombstones_preserved
+				if rep.runs_merged == 0 {
+					break
+				}
+			}
+			mut after_r := lsm.get(tk)!
+			bool_out = after_r.is_found()
+			after_r.destroy()
+			bool_sec = preserved >= 1 && lsm.level_run_count(2) >= 1
+		}
 		else {
 			return error('unsupported operation: ${op}')
 		}
@@ -723,6 +1060,9 @@ fn test_storage_index_contract() ! {
 		'lsm-tombstone-hides-older-run-and-merges-runs',
 		'lsm-snapshot-preserved-across-overwrite-delete-and-compact',
 		'lsm-compaction-budget-exceeded-rejected-atomically',
+		'lsm-blocked-bloom-v2-zero-fn-tombstone-and-unset-rejected',
+		'btree-prefix-v2-restart-seek-compat-and-corrupt-rejected',
+		'lsm-leveled-compaction-tombstone-safety-and-budget-rejected',
 	]
 	outcome := drift_v.run_drift_case(drift_v.RunOptions{
 		contract: 'storage-index'

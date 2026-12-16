@@ -10,6 +10,129 @@ const btree_internal_magic = [u8(`B`), `T`, `I`, `N`]!
 const btree_format_version = u16(1)
 const btree_meta_bytes = 52
 const btree_node_header_bytes = 8
+const btree_leaf_v2_header_bytes = 12
+const btree_leaf_v2_min_bytes = 16
+
+struct VarintStep {
+	val      u32
+	next_pos int
+	ok       bool
+}
+
+fn uvarint_u32_len(v u32) int {
+	mut x := v
+	mut n := 1
+	for x >= 0x80 {
+		x >>= 7
+		n += 1
+	}
+	return n
+}
+
+fn write_uvarint_u32(mut buf []u8, pos int, v u32) int {
+	mut p := pos
+	mut x := v
+	for x >= 0x80 {
+		buf[p] = u8((x & 0x7f) | 0x80)
+		p += 1
+		x >>= 7
+	}
+	buf[p] = u8(x)
+	return p + 1
+}
+
+fn read_uvarint_u32_step(buf []u8, pos int, limit int) VarintStep {
+	mut p := pos
+	mut shift := u32(0)
+	mut res := u32(0)
+	for p < limit {
+		b := buf[p]
+		p += 1
+		if shift == 28 {
+			if (b & 0xf0) != 0 {
+				return VarintStep{}
+			}
+			res |= u32(b) << 28
+			return VarintStep{
+				val:      res
+				next_pos: p
+				ok:       true
+			}
+		}
+		res |= u32(b & 0x7f) << shift
+		if (b & 0x80) == 0 {
+			return VarintStep{
+				val:      res
+				next_pos: p
+				ok:       true
+			}
+		}
+		shift += 7
+	}
+	return VarintStep{}
+}
+
+fn common_prefix_len_bytes(a []u8, b []u8) int {
+	min_len := if a.len < b.len { a.len } else { b.len }
+	mut i := 0
+	for i < min_len && a[i] == b[i] {
+		i += 1
+	}
+	return i
+}
+
+fn compare_buf_slice_lex(buf []u8, off int, len int, other []u8) int {
+	min_len := if len < other.len { len } else { other.len }
+	for i in 0 .. min_len {
+		a := buf[off + i]
+		b := other[i]
+		if a < b {
+			return -1
+		}
+		if a > b {
+			return 1
+		}
+	}
+	if len < other.len {
+		return -1
+	}
+	if len > other.len {
+		return 1
+	}
+	return 0
+}
+
+fn compare_two_buf_slices_lex(a []u8, a_off int, a_len int, b []u8, b_off int, b_len int) int {
+	min_len := if a_len < b_len { a_len } else { b_len }
+	for i in 0 .. min_len {
+		av := a[a_off + i]
+		bv := b[b_off + i]
+		if av < bv {
+			return -1
+		}
+		if av > bv {
+			return 1
+		}
+	}
+	if a_len < b_len {
+		return -1
+	}
+	if a_len > b_len {
+		return 1
+	}
+	return 0
+}
+
+fn clone_bytes_at(src []u8, off int, len int) []u8 {
+	if len <= 0 {
+		return []u8{}
+	}
+	mut out := []u8{len: len, cap: len}
+	for i in 0 .. len {
+		out[i] = src[off + i]
+	}
+	return out
+}
 
 struct CursorFrame {
 mut:
@@ -266,6 +389,39 @@ fn leaf_encoded_size(entries []LeafEntry) int {
 	return total
 }
 
+fn leaf_encoded_size_v2(entries []LeafEntry, restart_interval int) int {
+	if entries.len == 0 || entries.len > 65535 || restart_interval <= 0 {
+		return max_int
+	}
+	num_restarts := (entries.len + restart_interval - 1) / restart_interval
+	if num_restarts > 65535 {
+		return max_int
+	}
+	mut total := u64(btree_leaf_v2_header_bytes) + u64(num_restarts) * 4
+	for i in 0 .. entries.len {
+		shared := if i % restart_interval == 0 {
+			0
+		} else {
+			common_prefix_len_bytes(entries[i - 1].key, entries[i].key)
+		}
+		unshared := entries[i].key.len - shared
+		add := u64(uvarint_u32_len(u32(shared))) + u64(uvarint_u32_len(u32(unshared))) +
+			u64(uvarint_u32_len(u32(entries[i].val.len))) + u64(unshared) + u64(entries[i].val.len)
+		if add > u64(max_int) - total {
+			return max_int
+		}
+		total += add
+	}
+	return int(total)
+}
+
+fn leaf_encoded_size_for_cfg(entries []LeafEntry, cfg BPlusTreeConfig) int {
+	if cfg.leaf_encoding == .prefix_v2 {
+		return leaf_encoded_size_v2(entries, cfg.leaf_restart_interval)
+	}
+	return leaf_encoded_size(entries)
+}
+
 fn encode_leaf_payload(entries []LeafEntry) ![]u8 {
 	total := leaf_encoded_size(entries)
 	mut buf := []u8{len: total, cap: total}
@@ -296,12 +452,461 @@ fn encode_leaf_payload(entries []LeafEntry) ![]u8 {
 	return buf
 }
 
+fn encode_leaf_v2_payload(entries []LeafEntry, restart_interval int) ![]u8 {
+	if entries.len == 0 || entries.len > 65535 || restart_interval <= 0 || restart_interval > 65535 {
+		return errors.new_literal(err_invalid_key, .invalid_input, 'invalid prefix_v2 leaf parameters')
+	}
+	total := leaf_encoded_size_v2(entries, restart_interval)
+	if total == max_int {
+		return errors.new_literal(err_invalid_key, .invalid_input, 'prefix_v2 leaf size overflow')
+	}
+	num_restarts := (entries.len + restart_interval - 1) / restart_interval
+	mut buf := []u8{len: total, cap: total}
+	mut ok := false
+	defer {
+		if !ok {
+			unsafe { buf.free() }
+		}
+	}
+	buf[0] = btree_leaf_v2_magic[0]
+	buf[1] = btree_leaf_v2_magic[1]
+	buf[2] = btree_leaf_v2_magic[2]
+	buf[3] = btree_leaf_v2_magic[3]
+	buf[4] = u8(entries.len & 0xff)
+	buf[5] = u8((entries.len >> 8) & 0xff)
+	buf[6] = u8(restart_interval & 0xff)
+	buf[7] = u8((restart_interval >> 8) & 0xff)
+	buf[8] = u8(num_restarts & 0xff)
+	buf[9] = u8((num_restarts >> 8) & 0xff)
+	buf[10] = 0
+	buf[11] = 0
+
+	mut r_offs := []u32{len: num_restarts, cap: num_restarts}
+	defer {
+		unsafe { r_offs.free() }
+	}
+	mut pos := btree_leaf_v2_header_bytes
+	mut r_idx := 0
+	for i in 0 .. entries.len {
+		is_restart := (i % restart_interval) == 0
+		if is_restart {
+			r_offs[r_idx] = u32(pos)
+			r_idx += 1
+		}
+		shared := if is_restart {
+			0
+		} else {
+			common_prefix_len_bytes(entries[i - 1].key, entries[i].key)
+		}
+		unshared := entries[i].key.len - shared
+		pos = write_uvarint_u32(mut buf, pos, u32(shared))
+		pos = write_uvarint_u32(mut buf, pos, u32(unshared))
+		pos = write_uvarint_u32(mut buf, pos, u32(entries[i].val.len))
+		for j in 0 .. unshared {
+			buf[pos + j] = entries[i].key[shared + j]
+		}
+		pos += unshared
+		for j in 0 .. entries[i].val.len {
+			buf[pos + j] = entries[i].val[j]
+		}
+		pos += entries[i].val.len
+	}
+	for i in 0 .. num_restarts {
+		off := r_offs[i]
+		buf[pos] = u8(off & 0xff)
+		buf[pos + 1] = u8((off >> 8) & 0xff)
+		buf[pos + 2] = u8((off >> 16) & 0xff)
+		buf[pos + 3] = u8((off >> 24) & 0xff)
+		pos += 4
+	}
+	ok = true
+	return buf
+}
+
+fn encode_leaf_payload_for_cfg(entries []LeafEntry, cfg BPlusTreeConfig) ![]u8 {
+	if cfg.leaf_encoding == .prefix_v2 {
+		return encode_leaf_v2_payload(entries, cfg.leaf_restart_interval)
+	}
+	return encode_leaf_payload(entries)
+}
+
+fn encode_leaf_payload_fitting(entries []LeafEntry, cfg BPlusTreeConfig, payload_cap int) ![]u8 {
+	if leaf_encoded_size_for_cfg(entries, cfg) <= payload_cap {
+		return encode_leaf_payload_for_cfg(entries, cfg)
+	}
+	// Fallback for restart-alignment shifts or dense v2 leaves reopened under plain_v1:
+	// widen the BTL2 restart interval until the encoded leaf fits within payload_cap.
+	mut ri := if cfg.leaf_encoding == .prefix_v2 {
+		cfg.leaf_restart_interval
+	} else {
+		16
+	}
+	if ri < 1 {
+		ri = 1
+	}
+	for ri < entries.len && leaf_encoded_size_v2(entries, ri) > payload_cap {
+		if ri > entries.len / 2 {
+			ri = entries.len
+		} else {
+			ri *= 2
+		}
+	}
+	if leaf_encoded_size_v2(entries, ri) > payload_cap {
+		return errors.new_literal(err_invalid_key, .invalid_input, 'leaf exceeds page capacity')
+	}
+	return encode_leaf_v2_payload(entries, ri)
+}
+
+fn find_valid_leaf_split_idx(entries []LeafEntry, cfg BPlusTreeConfig, payload_cap int, allow_v2_fallback bool) int {
+	if entries.len < 2 {
+		return -1
+	}
+	mid := entries.len / 2
+	max_d := entries.len
+	for d in 0 .. max_d {
+		for sign in 0 .. 2 {
+			if d == 0 && sign == 1 {
+				continue
+			}
+			cand := if sign == 0 { mid + d } else { mid - d }
+			if cand < 1 || cand >= entries.len {
+				continue
+			}
+			if !allow_v2_fallback {
+				if leaf_encoded_size_for_cfg(entries[..cand], cfg) <= payload_cap
+					&& leaf_encoded_size_for_cfg(entries[cand..], cfg) <= payload_cap {
+					return cand
+				}
+			} else {
+				if leaf_encoded_size_v2(entries[..cand], cand) <= payload_cap
+					&& leaf_encoded_size_v2(entries[cand..], entries.len - cand) <= payload_cap {
+					return cand
+				}
+			}
+		}
+	}
+	return -1
+}
+
+struct LeafV2Header {
+	count            int
+	restart_interval int
+	num_restarts     int
+	restarts_base    int
+}
+
+fn parse_leaf_v2_header(view []u8) !LeafV2Header {
+	if view.len < btree_leaf_v2_min_bytes {
+		return errors.new_literal(err_corrupt_index, .corrupt, 'truncated btree v2 leaf page')
+	}
+	count := int(read_u16_le_at(view, 4)!)
+	restart_interval := int(read_u16_le_at(view, 6)!)
+	num_restarts := int(read_u16_le_at(view, 8)!)
+	res := read_u16_le_at(view, 10)!
+	if count == 0 || restart_interval == 0 || num_restarts == 0 || res != 0 {
+		return errors.new_literal(err_corrupt_index, .corrupt, 'invalid btree v2 leaf header')
+	}
+	exp_restarts := (count + restart_interval - 1) / restart_interval
+	if num_restarts != exp_restarts {
+		return errors.new_literal(err_corrupt_index, .corrupt, 'btree v2 restart count mismatch')
+	}
+	restarts_bytes := num_restarts * 4
+	if view.len - btree_leaf_v2_header_bytes < restarts_bytes {
+		return errors.new_literal(err_corrupt_index, .corrupt, 'truncated btree v2 restart table')
+	}
+	restarts_base := view.len - restarts_bytes
+	mut prev_off := u32(0)
+	mut prev_k_pos := 0
+	mut prev_k_len := 0
+	for r in 0 .. num_restarts {
+		off := read_u32_le_at(view, restarts_base + r * 4)!
+		if r == 0 {
+			if off != u32(btree_leaf_v2_header_bytes) {
+				return errors.new_literal(err_corrupt_index, .corrupt, 'btree v2 first restart offset invalid')
+			}
+		} else {
+			if off <= prev_off {
+				return errors.new_literal(err_corrupt_index, .corrupt, 'btree v2 restart offsets out of order')
+			}
+		}
+		if u64(off) >= u64(restarts_base) {
+			return errors.new_literal(err_corrupt_index, .corrupt, 'btree v2 restart offset out of bounds')
+		}
+		// Validate restart entry header and strict global monotonicity across all restart points.
+		s_step := read_uvarint_u32_step(view, int(off), restarts_base)
+		if !s_step.ok || s_step.val != 0 {
+			return errors.new_literal(err_corrupt_index, .corrupt, 'corrupt btree v2 restart entry')
+		}
+		u_step := read_uvarint_u32_step(view, s_step.next_pos, restarts_base)
+		if !u_step.ok || u_step.val == 0 {
+			return errors.new_literal(err_corrupt_index, .corrupt, 'corrupt btree v2 restart key len')
+		}
+		v_step := read_uvarint_u32_step(view, u_step.next_pos, restarts_base)
+		if !v_step.ok {
+			return errors.new_literal(err_corrupt_index, .corrupt, 'corrupt btree v2 restart val len')
+		}
+		k_pos := v_step.next_pos
+		if u64(u_step.val) > u64(restarts_base - k_pos) {
+			return errors.new_literal(err_corrupt_index, .corrupt, 'truncated btree v2 restart key')
+		}
+		v_pos := k_pos + int(u_step.val)
+		if u64(v_step.val) > u64(restarts_base - v_pos) {
+			return errors.new_literal(err_corrupt_index, .corrupt, 'truncated btree v2 restart value')
+		}
+		if r > 0
+			&& compare_two_buf_slices_lex(view, prev_k_pos, prev_k_len, view, k_pos, int(u_step.val)) >= 0 {
+			return errors.new_literal(err_corrupt_index, .corrupt, 'btree v2 restart keys out of order')
+		}
+		prev_off = off
+		prev_k_pos = k_pos
+		prev_k_len = int(u_step.val)
+	}
+	return LeafV2Header{
+		count:            count
+		restart_interval: restart_interval
+		num_restarts:     num_restarts
+		restarts_base:    restarts_base
+	}
+}
+
+fn decode_leaf_v2_payload(view []u8) !LeafNode {
+	hdr := parse_leaf_v2_header(view)!
+	mut pos := btree_leaf_v2_header_bytes
+	mut entries := []LeafEntry{cap: hdr.count}
+	mut entries_ok := false
+	defer {
+		if !entries_ok {
+			for j in 0 .. entries.len {
+				entries[j].destroy()
+			}
+			if entries.cap > 0 {
+				unsafe { entries.free() }
+			}
+		}
+	}
+	for i in 0 .. hdr.count {
+		is_restart := (i % hdr.restart_interval) == 0
+		if is_restart {
+			r_idx := i / hdr.restart_interval
+			exp_off := read_u32_le_at(view, hdr.restarts_base + r_idx * 4)!
+			if u64(pos) != u64(exp_off) {
+				return errors.new_literal(err_corrupt_index, .corrupt, 'btree v2 restart offset mismatch')
+			}
+		}
+		s_step := read_uvarint_u32_step(view, pos, hdr.restarts_base)
+		if !s_step.ok {
+			return errors.new_literal(err_corrupt_index, .corrupt, 'corrupt btree v2 shared prefix varint')
+		}
+		u_step := read_uvarint_u32_step(view, s_step.next_pos, hdr.restarts_base)
+		if !u_step.ok {
+			return errors.new_literal(err_corrupt_index, .corrupt, 'corrupt btree v2 unshared len varint')
+		}
+		v_step := read_uvarint_u32_step(view, u_step.next_pos, hdr.restarts_base)
+		if !v_step.ok {
+			return errors.new_literal(err_corrupt_index, .corrupt, 'corrupt btree v2 value len varint')
+		}
+		pos = v_step.next_pos
+		shared := s_step.val
+		unshared := u_step.val
+		vlen := v_step.val
+		if is_restart && shared != 0 {
+			return errors.new_literal(err_corrupt_index, .corrupt, 'btree v2 restart point has non-zero shared prefix')
+		}
+		if i > 0 && u64(shared) > u64(entries[i - 1].key.len) {
+			return errors.new_literal(err_corrupt_index, .corrupt, 'btree v2 shared prefix exceeds previous key length')
+		}
+		full_klen_u64 := u64(shared) + u64(unshared)
+		if full_klen_u64 == 0 || full_klen_u64 > u64(max_int) {
+			return errors.new_literal(err_corrupt_index, .corrupt, 'invalid btree v2 reconstructed key length')
+		}
+		if u64(unshared) > u64(hdr.restarts_base - pos) {
+			return errors.new_literal(err_corrupt_index, .corrupt, 'truncated btree v2 key delta')
+		}
+		delta_pos := pos
+		pos += int(unshared)
+		if u64(vlen) > u64(hdr.restarts_base - pos) {
+			return errors.new_literal(err_corrupt_index, .corrupt, 'truncated btree v2 value')
+		}
+		val_pos := pos
+		pos += int(vlen)
+
+		mut full_key := []u8{len: int(full_klen_u64), cap: int(full_klen_u64)}
+		if shared > 0 {
+			prev_k := entries[i - 1].key
+			for j in 0 .. int(shared) {
+				full_key[j] = prev_k[j]
+			}
+		}
+		for j in 0 .. int(unshared) {
+			full_key[int(shared) + j] = view[delta_pos + j]
+		}
+		if i > 0 && compare_bytes_lex(entries[i - 1].key, full_key) >= 0 {
+			unsafe { full_key.free() }
+			return errors.new_literal(err_corrupt_index, .corrupt, 'btree v2 leaf keys out of order')
+		}
+		entries << LeafEntry{
+			key: full_key
+			val: clone_bytes_at(view, val_pos, int(vlen))
+		}
+	}
+	if pos != hdr.restarts_base {
+		return errors.new_literal(err_corrupt_index, .corrupt, 'trailing bytes in btree v2 leaf page')
+	}
+	entries_ok = true
+	return LeafNode{
+		entries: entries
+	}
+}
+
+fn lookup_leaf_v2_payload(view []u8, key []u8) !LookupResult {
+	hdr := parse_leaf_v2_header(view)!
+	mut lo := 0
+	mut hi := hdr.num_restarts
+	for lo < hi {
+		mid := lo + (hi - lo) / 2
+		off := int(read_u32_le_at(view, hdr.restarts_base + mid * 4)!)
+		s_step := read_uvarint_u32_step(view, off, hdr.restarts_base)
+		u_step := read_uvarint_u32_step(view, s_step.next_pos, hdr.restarts_base)
+		v_step := read_uvarint_u32_step(view, u_step.next_pos, hdr.restarts_base)
+		k_pos := v_step.next_pos
+		cmp := compare_buf_slice_lex(view, k_pos, int(u_step.val), key)
+		if cmp <= 0 {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo == 0 {
+		return LookupResult{
+			found:       false
+			initialized: true
+		}
+	}
+	r_idx := lo - 1
+	block_start := int(read_u32_le_at(view, hdr.restarts_base + r_idx * 4)!)
+	block_end := if r_idx + 1 < hdr.num_restarts {
+		int(read_u32_le_at(view, hdr.restarts_base + (r_idx + 1) * 4)!)
+	} else {
+		hdr.restarts_base
+	}
+	exp_block_entries := if r_idx + 1 < hdr.num_restarts {
+		hdr.restart_interval
+	} else {
+		hdr.count - r_idx * hdr.restart_interval
+	}
+	block_len := block_end - block_start
+	mut scratch := []u8{len: block_len, cap: block_len}
+	defer {
+		unsafe { scratch.free() }
+	}
+	mut pos := block_start
+	mut cur_len := 0
+	mut step_idx := 0
+	mut found := false
+	mut match_val_pos := 0
+	mut match_vlen := 0
+	// Validate every entry and exact cardinality of the target restart block before returning.
+	for pos < block_end {
+		if step_idx >= exp_block_entries {
+			return errors.new_literal(err_corrupt_index, .corrupt, 'btree v2 restart block exceeds expected count')
+		}
+		s_step := read_uvarint_u32_step(view, pos, block_end)
+		if !s_step.ok {
+			return errors.new_literal(err_corrupt_index, .corrupt, 'corrupt btree v2 shared prefix varint')
+		}
+		u_step := read_uvarint_u32_step(view, s_step.next_pos, block_end)
+		if !u_step.ok {
+			return errors.new_literal(err_corrupt_index, .corrupt, 'corrupt btree v2 unshared len varint')
+		}
+		v_step := read_uvarint_u32_step(view, u_step.next_pos, block_end)
+		if !v_step.ok {
+			return errors.new_literal(err_corrupt_index, .corrupt, 'corrupt btree v2 value len varint')
+		}
+		pos = v_step.next_pos
+		shared := int(s_step.val)
+		unshared := int(u_step.val)
+		vlen := int(v_step.val)
+		if step_idx == 0 && shared != 0 {
+			return errors.new_literal(err_corrupt_index, .corrupt, 'btree v2 restart entry has non-zero shared prefix')
+		}
+		if step_idx > 0 && u64(s_step.val) > u64(cur_len) {
+			return errors.new_literal(err_corrupt_index, .corrupt, 'btree v2 shared prefix exceeds previous key length')
+		}
+		full_klen_u64 := u64(s_step.val) + u64(u_step.val)
+		if full_klen_u64 == 0 || full_klen_u64 > u64(block_len) {
+			return errors.new_literal(err_corrupt_index, .corrupt, 'invalid btree v2 key length')
+		}
+		if u64(u_step.val) > u64(block_end - pos) {
+			return errors.new_literal(err_corrupt_index, .corrupt, 'truncated btree v2 key delta')
+		}
+		delta_pos := pos
+		pos += unshared
+		if u64(v_step.val) > u64(block_end - pos) {
+			return errors.new_literal(err_corrupt_index, .corrupt, 'truncated btree v2 value')
+		}
+		val_pos := pos
+		pos += vlen
+
+		if step_idx > 0 {
+			// Verify strict ascending order against previous key still stored in scratch[..cur_len].
+			ord := compare_two_buf_slices_lex(scratch, shared, cur_len - shared, view,
+				delta_pos, unshared)
+			if ord >= 0 {
+				return errors.new_literal(err_corrupt_index, .corrupt, 'btree v2 leaf keys out of order')
+			}
+		}
+		for j in 0 .. unshared {
+			scratch[shared + j] = view[delta_pos + j]
+		}
+		cur_len = int(full_klen_u64)
+		step_idx += 1
+
+		if !found && compare_buf_slice_lex(scratch, 0, cur_len, key) == 0 {
+			found = true
+			match_val_pos = val_pos
+			match_vlen = vlen
+		}
+	}
+	if step_idx != exp_block_entries || pos != block_end {
+		return errors.new_literal(err_corrupt_index, .corrupt, 'btree v2 restart block count mismatch')
+	}
+	if r_idx + 1 < hdr.num_restarts && cur_len > 0 {
+		// Verify last key of block r_idx is strictly less than first key of block r_idx + 1.
+		ns_step := read_uvarint_u32_step(view, block_end, hdr.restarts_base)
+		nu_step := read_uvarint_u32_step(view, ns_step.next_pos, hdr.restarts_base)
+		nv_step := read_uvarint_u32_step(view, nu_step.next_pos, hdr.restarts_base)
+		if compare_two_buf_slices_lex(scratch, 0, cur_len, view, nv_step.next_pos, int(nu_step.val)) >= 0 {
+			return errors.new_literal(err_corrupt_index, .corrupt, 'btree v2 restart blocks out of order')
+		}
+	}
+	if !found {
+		return LookupResult{
+			found:       false
+			initialized: true
+		}
+	}
+	return LookupResult{
+		found:       true
+		val:         clone_bytes_at(view, match_val_pos, match_vlen)
+		initialized: true
+	}
+}
+
+fn is_leaf_v2_magic(view []u8) bool {
+	return view.len >= 4 && view[0] == btree_leaf_v2_magic[0]
+		&& view[1] == btree_leaf_v2_magic[1] && view[2] == btree_leaf_v2_magic[2]
+		&& view[3] == btree_leaf_v2_magic[3]
+}
+
 fn decode_leaf_payload(kind pages.PageKind, view []u8) !LeafNode {
 	if kind != .index_leaf {
 		return errors.new_literal(err_corrupt_index, .corrupt, 'unexpected page kind for btree leaf')
 	}
 	if view.len < btree_node_header_bytes {
 		return errors.new_literal(err_corrupt_index, .corrupt, 'truncated btree leaf page')
+	}
+	if is_leaf_v2_magic(view) {
+		return decode_leaf_v2_payload(view)
 	}
 	for i in 0 .. 4 {
 		if view[i] != btree_leaf_magic[i] {
@@ -554,11 +1159,18 @@ fn (t &BPlusTree) validate_kv(pager &pages.Pager, key []u8, value []u8) ! {
 	if key.len == 0 || key.len > t.cfg.max_key_bytes || value.len > t.cfg.max_value_bytes {
 		return errors.new_literal(err_invalid_key, .invalid_input, 'invalid key or value length')
 	}
-	payload_cap := pager.page_size() - pages.page_header_bytes
-	if btree_node_header_bytes + 8 + key.len + value.len > payload_cap {
+	payload_cap := u64(pager.page_size() - pages.page_header_bytes)
+	single_leaf_bytes := if t.cfg.leaf_encoding == .prefix_v2 {
+		u64(btree_leaf_v2_header_bytes) + u64(4) + u64(1) + u64(uvarint_u32_len(u32(key.len))) +
+			u64(uvarint_u32_len(u32(value.len))) + u64(key.len) + u64(value.len)
+	} else {
+		u64(btree_node_header_bytes) + u64(8) + u64(key.len) + u64(value.len)
+	}
+	if single_leaf_bytes > payload_cap {
 		return errors.new_literal(err_invalid_key, .invalid_input, 'entry exceeds leaf page capacity')
 	}
-	if btree_node_header_bytes + 16 + 4 + key.len > payload_cap {
+	internal_bytes := u64(btree_node_header_bytes) + u64(16) + u64(4) + u64(key.len)
+	if internal_bytes > payload_cap {
 		return errors.new_literal(err_invalid_key, .invalid_input, 'key exceeds internal page capacity')
 	}
 }
@@ -772,7 +1384,7 @@ fn (mut t BPlusTree) upsert_internal(mut pager pages.Pager, key []u8, value []u8
 			}
 			unsafe { entries.free() }
 		}
-		payload := encode_leaf_payload(entries)!
+		payload := encode_leaf_payload_for_cfg(entries, t.cfg)!
 		defer {
 			unsafe { payload.free() }
 		}
@@ -888,8 +1500,8 @@ fn (mut t BPlusTree) upsert_internal(mut pager pages.Pager, key []u8, value []u8
 		}
 	}
 
-	if leaf_encoded_size(updated) <= payload_cap {
-		lpayload := encode_leaf_payload(updated)!
+	if leaf_encoded_size_for_cfg(updated, t.cfg) <= payload_cap {
+		lpayload := encode_leaf_payload_for_cfg(updated, t.cfg)!
 		defer {
 			unsafe { lpayload.free() }
 		}
@@ -898,26 +1510,29 @@ fn (mut t BPlusTree) upsert_internal(mut pager pages.Pager, key []u8, value []u8
 			return err
 		}
 	} else {
-		mut split_idx := updated.len / 2
-		if split_idx < 1 {
-			split_idx = 1
+		// Scan all split points ordered by proximity to midpoint (handles non-monotonic prefix restart shifts).
+		mut split_idx := find_valid_leaf_split_idx(updated, t.cfg, payload_cap, false)
+		mut use_fallback := false
+		if split_idx < 0 {
+			split_idx = find_valid_leaf_split_idx(updated, t.cfg, payload_cap, true)
+			use_fallback = true
 		}
-		for split_idx < updated.len - 1
-			&& leaf_encoded_size(updated[split_idx..]) > payload_cap {
-			split_idx += 1
-		}
-		for split_idx > 1 && leaf_encoded_size(updated[..split_idx]) > payload_cap {
-			split_idx -= 1
-		}
-		if leaf_encoded_size(updated[..split_idx]) > payload_cap
-			|| leaf_encoded_size(updated[split_idx..]) > payload_cap {
+		if split_idx < 0 {
 			return errors.new_literal(err_invalid_key, .invalid_input, 'leaf split exceeds page capacity')
 		}
-		left_payload := encode_leaf_payload(updated[..split_idx])!
+		left_payload := if use_fallback {
+			encode_leaf_payload_fitting(updated[..split_idx], t.cfg, payload_cap)!
+		} else {
+			encode_leaf_payload_for_cfg(updated[..split_idx], t.cfg)!
+		}
 		defer {
 			unsafe { left_payload.free() }
 		}
-		right_payload := encode_leaf_payload(updated[split_idx..])!
+		right_payload := if use_fallback {
+			encode_leaf_payload_fitting(updated[split_idx..], t.cfg, payload_cap)!
+		} else {
+			encode_leaf_payload_for_cfg(updated[split_idx..], t.cfg)!
+		}
 		defer {
 			unsafe { right_payload.free() }
 		}
@@ -1244,7 +1859,8 @@ pub fn (mut t BPlusTree) remove(mut pager pages.Pager, key []u8) !RemoveResult {
 				unsafe { updated.free() }
 			}
 		}
-		lpayload := encode_leaf_payload(updated)!
+		payload_cap := pager.page_size() - pages.page_header_bytes
+		lpayload := encode_leaf_payload_fitting(updated, t.cfg, payload_cap)!
 		defer {
 			unsafe { lpayload.free() }
 		}
@@ -1380,6 +1996,12 @@ pub fn (mut t BPlusTree) get(mut pager pages.Pager, key []u8) !LookupResult {
 		cur_pid = next_pid
 	}
 	lkind, lplen := read_page_payload_into(mut pager, cur_pid, mut pbuf)!
+	if lkind != .index_leaf {
+		return errors.new_literal(err_corrupt_index, .corrupt, 'unexpected page kind for btree leaf')
+	}
+	if is_leaf_v2_magic(pbuf[..lplen]) {
+		return lookup_leaf_v2_payload(pbuf[..lplen], key)
+	}
 	mut leaf := decode_leaf_payload(lkind, pbuf[..lplen])!
 	defer {
 		leaf.destroy()

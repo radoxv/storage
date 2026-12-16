@@ -2,9 +2,29 @@ module index
 
 import base.errors
 import base.resources
+import codec
 import collections.hash
 import os
 import storage.pages
+
+fn merge_lsm_runs(runs []LsmRun, total_entries int, snaps []LsmSnapshotState) LsmMergeOutput {
+	if total_entries == 0 || runs.len == 0 {
+		return LsmMergeOutput{}
+	}
+	mut selected := []int{len: runs.len, cap: runs.len}
+	defer {
+		unsafe { selected.free() }
+	}
+	for i in 0 .. runs.len {
+		selected[i] = i
+	}
+	return merge_lsm_runs_indexed(runs, selected, []int{}, total_entries, snaps)
+}
+
+fn encode_lsst_bytes(table_id u64, level u8, entries []LsmEntry, checksum codec.ChecksumPolicy) ![]u8 {
+	empty := LsmBloomFilter{}
+	return encode_lsst_bytes_with_bloom(table_id, level, entries, &empty, checksum)
+}
 
 fn bytes_of(s string) []u8 {
 	mut out := []u8{len: s.len, cap: s.len}
@@ -1793,4 +1813,1013 @@ fn test_lsm_compaction_many_runs_snapshots_and_crash_atomicity() ! {
 		return err
 	}
 	lsm4.destroy()
+}
+
+fn make_url_test_key(i int) []u8 {
+	s := 'https://api.example.com/v1/tenants/t${i / 10:03d}/items/item-${i:05d}'
+	mut out := []u8{len: s.len, cap: s.len}
+	for j in 0 .. s.len {
+		out[j] = s[j]
+	}
+	unsafe { s.free() }
+	return out
+}
+
+fn test_lsm_blocked_bloom_v2_reopen_tombstones_and_corruption() ! {
+	// 1. Fail-closed Bloom config validation.
+	bad_cfgs := [
+		LsmConfig{
+			memtable_max_entries: 8
+			memtable_max_bytes:   1024
+			max_key_bytes:        64
+			max_value_bytes:      64
+			max_levels:           4
+			max_snapshots:        4
+			durability:           .memory_only
+			checksum:             .crc32c
+			bloom_policy:         .unset
+		},
+		LsmConfig{
+			memtable_max_entries: 8
+			memtable_max_bytes:   1024
+			max_key_bytes:        64
+			max_value_bytes:      64
+			max_levels:           4
+			max_snapshots:        4
+			durability:           .memory_only
+			checksum:             .crc32c
+			bloom_policy:         .disabled
+			bloom_bits_per_key:   10
+		},
+		LsmConfig{
+			memtable_max_entries: 8
+			memtable_max_bytes:   1024
+			max_key_bytes:        64
+			max_value_bytes:      64
+			max_levels:           4
+			max_snapshots:        4
+			durability:           .memory_only
+			checksum:             .crc32c
+			bloom_policy:         .blocked_64b
+			bloom_bits_per_key:   0
+		},
+		LsmConfig{
+			memtable_max_entries: 8
+			memtable_max_bytes:   1024
+			max_key_bytes:        64
+			max_value_bytes:      64
+			max_levels:           4
+			max_snapshots:        4
+			durability:           .memory_only
+			checksum:             .crc32c
+			bloom_policy:         .blocked_64b
+			bloom_bits_per_key:   65
+		},
+	]
+	defer {
+		unsafe { bad_cfgs.free() }
+	}
+	for cfg in bad_cfgs {
+		if _ := open_lsm_memory(cfg) {
+			assert false
+		} else {
+			assert errors.code_of(err) == err_invalid_config
+			errors.destroy_error(err)
+		}
+	}
+
+	// 2. 0 false negatives across present keys, tombstones shadowing older runs, and snapshots.
+	base_tmp := os.temp_dir()
+	tmp_dir := '${base_tmp}${os.path_separator}radoxv_storage_bloom_${os.getpid()}'
+	unsafe { base_tmp.free() }
+	idx_ensure_dir(tmp_dir) or {
+		unsafe { tmp_dir.free() }
+		return err
+	}
+	mpath := '${tmp_dir}${os.path_separator}MANIFEST'
+	mtmp := '${tmp_dir}${os.path_separator}MANIFEST.tmp'
+	lpath := '${tmp_dir}${os.path_separator}lsm.lock'
+	defer {
+		for tid in 1 .. 40 {
+			sp := sst_path_owned(tmp_dir, u64(tid))
+			idx_remove_file(sp)
+			unsafe { sp.free() }
+		}
+		idx_remove_file(mtmp)
+		idx_remove_file(mpath)
+		idx_remove_file(lpath)
+		unsafe {
+			mtmp.free()
+			mpath.free()
+			lpath.free()
+		}
+		os.rmdir(tmp_dir) or { errors.destroy_error(err) }
+		unsafe { tmp_dir.free() }
+	}
+
+	// First write LSST v1 runs (bloom_policy: .disabled) to verify backward-compatible v1 reopen!
+	v1_cfg := LsmConfig{
+		memtable_max_entries: 16
+		memtable_max_bytes:   8192
+		max_key_bytes:        64
+		max_value_bytes:      64
+		max_levels:           4
+		max_snapshots:        8
+		durability:           .fsync_data
+		checksum:             .crc32c
+		bloom_policy:         .disabled
+	}
+	mut lsm_v1 := open_lsm_dir(tmp_dir, v1_cfg)!
+	for i in 0 .. 20 {
+		kb := numbered_key(i)
+		vb := numbered_val(i)
+		lsm_v1.put(kb, vb)!
+		unsafe {
+			kb.free()
+			vb.free()
+		}
+	}
+	_ = lsm_v1.flush_memtable()!
+	lsm_v1.close()!
+	lsm_v1.destroy()
+
+	// Reopen same directory with LSST v2 Blocked Bloom enabled: v1 runs must still read with 0 FN!
+	v2_cfg := LsmConfig{
+		memtable_max_entries: 16
+		memtable_max_bytes:   8192
+		max_key_bytes:        64
+		max_value_bytes:      64
+		max_levels:           4
+		max_snapshots:        8
+		durability:           .fsync_data
+		checksum:             .crc32c
+		bloom_policy:         .blocked_64b
+		bloom_bits_per_key:   10
+	}
+	mut lsm_v2 := open_lsm_dir(tmp_dir, v2_cfg)!
+	defer {
+		lsm_v2.destroy()
+	}
+	mut snap_before := lsm_v2.snapshot()!
+	for i in 0 .. 20 {
+		kb := numbered_key(i)
+		mut lr := lsm_v2.get(kb)!
+		assert lr.is_found()
+		lr.destroy()
+		unsafe { kb.free() }
+	}
+	// Delete even keys and overwrite odd keys in new v2 runs, flush so tombstones live in Bloom-indexed runs!
+	for i in 0 .. 20 {
+		kb := numbered_key(i)
+		if i % 2 == 0 {
+			lsm_v2.delete(kb)!
+		} else {
+			vb := numbered_val(i + 50)
+			lsm_v2.put(kb, vb)!
+			unsafe { vb.free() }
+		}
+		unsafe { kb.free() }
+	}
+	_ = lsm_v2.flush_memtable()!
+	assert lsm_v2.stats().bloom_bytes > 0
+
+	// Verify 0 FN on tombstones (even keys absent live, present at snap_before) and overwrites.
+	for i in 0 .. 20 {
+		kb := numbered_key(i)
+		mut lr := lsm_v2.get(kb)!
+		if i % 2 == 0 {
+			assert !lr.is_found()
+		} else {
+			exp_v := numbered_val(i + 50)
+			assert lr.is_found() && pages.equal_bytes(lr.value_view(), exp_v)
+			unsafe { exp_v.free() }
+		}
+		lr.destroy()
+		mut sr := lsm_v2.get_at(snap_before, kb)!
+		exp_old := numbered_val(i)
+		assert sr.is_found() && pages.equal_bytes(sr.value_view(), exp_old)
+		unsafe { exp_old.free() }
+		sr.destroy()
+		unsafe { kb.free() }
+	}
+	// Query absent keys to confirm Bloom rejects majority of misses (FPR bound).
+	mut miss_kb := [u8(`k`), `0`, `5`, `_`, `m`, `0`, `0`, `0`, `0`]
+	defer {
+		unsafe { miss_kb.free() }
+	}
+	for i in 0 .. 500 {
+		miss_kb[5] = u8(`0` + ((i / 1000) % 10))
+		miss_kb[6] = u8(`0` + ((i / 100) % 10))
+		miss_kb[7] = u8(`0` + ((i / 10) % 10))
+		miss_kb[8] = u8(`0` + (i % 10))
+		mut lr := lsm_v2.get(miss_kb)!
+		assert !lr.is_found()
+		lr.destroy()
+	}
+	st := lsm_v2.stats()
+	assert st.bloom_rejects > 400
+	lsm_v2.release_snapshot(mut snap_before)!
+	_ = lsm_v2.compact(resources.unlimited_limit())!
+	lsm_v2.close()!
+	lsm_v2.destroy()
+
+	// Reopen compacted v2 directory and confirm persisted Bloom filter works after reopen.
+	mut lsm_re := open_lsm_dir(tmp_dir, v2_cfg)!
+	defer {
+		lsm_re.destroy()
+	}
+	assert lsm_re.stats().bloom_bytes > 0
+	for i in 0 .. 20 {
+		kb := numbered_key(i)
+		mut lr := lsm_re.get(kb)!
+		assert lr.is_found() == (i % 2 == 1)
+		lr.destroy()
+		unsafe { kb.free() }
+	}
+	lsm_re.close()!
+
+	// 3. Corrupt LSST v2 Bloom section must fail closed (even under .none_checksum!).
+	mut synth := []LsmEntry{cap: 4}
+	defer {
+		for i in 0 .. synth.len {
+			synth[i].destroy()
+		}
+		unsafe { synth.free() }
+	}
+	for i in 0 .. 4 {
+		kb := numbered_key(i)
+		synth << LsmEntry{
+			key:     kb
+			seq:     u64(i + 1)
+			deleted: false
+			val:     numbered_val(i)
+		}
+	}
+	mut bl := build_lsm_bloom(synth, v2_cfg)!
+	defer {
+		bl.destroy()
+	}
+	raw_nocrc := encode_lsst_bytes_with_bloom(7, 0, synth, &bl, .none_checksum)!
+	defer {
+		unsafe { raw_nocrc.free() }
+	}
+	mut ok_run := decode_lsst_bytes(raw_nocrc, .none_checksum)!
+	assert ok_run.bloom.num_blocks == bl.num_blocks
+	ok_run.destroy()
+
+	// Flip 1 bit inside Bloom words -> dedicated bloom_crc32c catches corruption fail-closed!
+	mut bad_word := clone_bytes(raw_nocrc)
+	defer {
+		unsafe { bad_word.free() }
+	}
+	bad_word[bad_word.len - 16] ^= 0x01
+	if mut bad_r := decode_lsst_bytes(bad_word, .none_checksum) {
+		bad_r.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_index
+		errors.destroy_error(err)
+	}
+	// Truncate Bloom section -> err_corrupt_index.
+	mut trunc := clone_bytes(raw_nocrc[..raw_nocrc.len - 8])
+	defer {
+		unsafe { trunc.free() }
+	}
+	if mut bad_r2 := decode_lsst_bytes(trunc, .none_checksum) {
+		bad_r2.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_index
+		errors.destroy_error(err)
+	}
+
+	// CRC-valid LSST v2 whose Bloom words are all zeros (omits stored keys) must fail closed!
+	mut bad_sem := clone_bytes(raw_nocrc)
+	defer {
+		unsafe { bad_sem.free() }
+	}
+	bloom_crc_pos := bad_sem.len - 8
+	bloom_words_bytes := bl.num_blocks * 64
+	bloom_start := bloom_crc_pos - (8 + bloom_words_bytes)
+	for bi in (bloom_start + 8) .. bloom_crc_pos {
+		bad_sem[bi] = 0
+	}
+	re_crc := pages.crc32c(bad_sem[bloom_start..bloom_crc_pos])
+	bad_sem[bloom_crc_pos] = u8(re_crc & 0xff)
+	bad_sem[bloom_crc_pos + 1] = u8((re_crc >> 8) & 0xff)
+	bad_sem[bloom_crc_pos + 2] = u8((re_crc >> 16) & 0xff)
+	bad_sem[bloom_crc_pos + 3] = u8((re_crc >> 24) & 0xff)
+	if mut bad_r3 := decode_lsst_bytes(bad_sem, .none_checksum) {
+		bad_r3.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_index
+		errors.destroy_error(err)
+	}
+
+	// LSST v2 without lsm_flag_bloom must fail closed!
+	raw_v1_nocrc := encode_lsst_bytes(7, 0, synth, .none_checksum)!
+	defer {
+		unsafe { raw_v1_nocrc.free() }
+	}
+	mut bad_v2_flag := clone_bytes(raw_v1_nocrc)
+	defer {
+		unsafe { bad_v2_flag.free() }
+	}
+	bad_v2_flag[4] = u8(sstable_format_version_v2 & 0xff)
+	bad_v2_flag[5] = u8((sstable_format_version_v2 >> 8) & 0xff)
+	if mut bad_r4 := decode_lsst_bytes(bad_v2_flag, .none_checksum) {
+		bad_r4.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_index
+		errors.destroy_error(err)
+	}
+}
+
+fn test_btree_prefix_v2_roundtrip_v1_compat_and_corruption() ! {
+	mut pg := make_mem_pager(4096, 128)!
+	defer {
+		pg.destroy()
+	}
+
+	// 1. Config validation fail-closed checks.
+	bad_bt_cfgs := [
+		BPlusTreeConfig{
+			max_key_bytes:   64
+			max_value_bytes: 64
+			max_entries:     64
+			leaf_encoding:   .unset
+		},
+		BPlusTreeConfig{
+			max_key_bytes:         64
+			max_value_bytes:       64
+			max_entries:           64
+			leaf_encoding:         .plain_v1
+			leaf_restart_interval: 8
+		},
+		BPlusTreeConfig{
+			max_key_bytes:         64
+			max_value_bytes:       64
+			max_entries:           64
+			leaf_encoding:         .prefix_v2
+			leaf_restart_interval: 0
+		},
+		BPlusTreeConfig{
+			max_key_bytes:         64
+			max_value_bytes:       64
+			max_entries:           64
+			leaf_encoding:         .prefix_v2
+			leaf_restart_interval: 70000
+		},
+	]
+	defer {
+		unsafe { bad_bt_cfgs.free() }
+	}
+	for c in bad_bt_cfgs {
+		if _ := c.validate() {
+			assert false
+		} else {
+			assert errors.code_of(err) == err_invalid_config
+			errors.destroy_error(err)
+		}
+	}
+
+	// 2. Space reduction & round-trip parity vs v1 across URL keys + v1<->v2 reopen compat.
+	mut pg_v1 := make_mem_pager(4096, 256)!
+	defer {
+		pg_v1.destroy()
+	}
+	mut pg_v2 := make_mem_pager(4096, 256)!
+	defer {
+		pg_v2.destroy()
+	}
+	v1_cfg := BPlusTreeConfig{
+		max_key_bytes:   128
+		max_value_bytes: 64
+		max_entries:     512
+		leaf_encoding:   .plain_v1
+	}
+	v2_cfg := BPlusTreeConfig{
+		max_key_bytes:         128
+		max_value_bytes:       64
+		max_entries:           512
+		leaf_encoding:         .prefix_v2
+		leaf_restart_interval: 8
+	}
+	mut bt1 := create_bplus_tree(mut pg_v1, v1_cfg)!
+	defer {
+		bt1.destroy()
+	}
+	mut bt2 := create_bplus_tree(mut pg_v2, v2_cfg)!
+	defer {
+		bt2.destroy()
+	}
+	for i in 0 .. 400 {
+		idx := (i * 37) % 400
+		kb := make_url_test_key(idx)
+		vb := numbered_val(idx)
+		bt1.put(mut pg_v1, kb, vb)!
+		bt2.put(mut pg_v2, kb, vb)!
+		unsafe {
+			kb.free()
+			vb.free()
+		}
+	}
+	// Prefix v2 must use significantly fewer pages (> 50% reduction) on shared-prefix URLs!
+	assert pg_v2.stats().allocated_pages * 2 < pg_v1.stats().allocated_pages
+
+	// Point lookup & range parity + miss checks.
+	for i in 0 .. 400 {
+		kb := make_url_test_key(i)
+		mut r1 := bt1.get(mut pg_v1, kb)!
+		mut r2 := bt2.get(mut pg_v2, kb)!
+		assert r1.is_found() && r2.is_found()
+		assert pages.equal_bytes(r1.value_view(), r2.value_view())
+		r1.destroy()
+		r2.destroy()
+		unsafe { kb.free() }
+	}
+	miss_lo := bytes_of('000_before_all')
+	miss_hi := bytes_of('zzz_after_all')
+	defer {
+		unsafe {
+			miss_lo.free()
+			miss_hi.free()
+		}
+	}
+	mut mr1 := bt2.get(mut pg_v2, miss_lo)!
+	assert !mr1.is_found()
+	mr1.destroy()
+	mut mr2 := bt2.get(mut pg_v2, miss_hi)!
+	assert !mr2.is_found()
+	mr2.destroy()
+
+	// Reopen v1 tree with v2 config -> reads existing v1 leaves & writes v2 leaves cleanly.
+	mut bt1_as_v2 := open_bplus_tree(mut pg_v1, bt1.meta_page_id(), v2_cfg)!
+	defer {
+		bt1_as_v2.destroy()
+	}
+	k_check := make_url_test_key(42)
+	mut rc1 := bt1_as_v2.get(mut pg_v1, k_check)!
+	assert rc1.is_found()
+	rc1.destroy()
+	k_extra := make_url_test_key(300)
+	v_extra := numbered_val(300)
+	bt1_as_v2.put(mut pg_v1, k_extra, v_extra)!
+	mut rc2 := bt1_as_v2.get(mut pg_v1, k_extra)!
+	assert rc2.is_found() && pages.equal_bytes(rc2.value_view(), v_extra)
+	rc2.destroy()
+	unsafe {
+		k_check.free()
+		k_extra.free()
+		v_extra.free()
+	}
+
+	// Reopen v2 tree with v1 config -> reads existing v2 leaves via get/range and removes cleanly!
+	mut bt2_as_v1 := open_bplus_tree(mut pg_v2, bt2.meta_page_id(), v1_cfg)!
+	defer {
+		bt2_as_v1.destroy()
+	}
+	k_rm := make_url_test_key(0)
+	rem := bt2_as_v1.remove(mut pg_v2, k_rm)!
+	assert rem.removed
+	mut after_rm := bt2_as_v1.get(mut pg_v2, k_rm)!
+	assert !after_rm.is_found()
+	after_rm.destroy()
+	unsafe { k_rm.free() }
+
+	// 3. Corrupt BTL2 payload fail-closed checks (0 leaks under LSan!).
+	mut entries := []LeafEntry{cap: 4}
+	defer {
+		for i in 0 .. entries.len {
+			entries[i].destroy()
+		}
+		unsafe { entries.free() }
+	}
+	for i in 0 .. 4 {
+		entries << LeafEntry{
+			key: make_url_test_key(i)
+			val: numbered_val(i)
+		}
+	}
+	good_v2 := encode_leaf_v2_payload(entries, 2)!
+	defer {
+		unsafe { good_v2.free() }
+	}
+	// Verify valid decode & lookup first.
+	mut dec_ok := decode_leaf_v2_payload(good_v2)!
+	assert dec_ok.entries.len == 4
+	dec_ok.destroy()
+
+	// (a) Corrupt shared prefix > prev_key.len on entry 1.
+	mut bad_shared := clone_bytes(good_v2)
+	defer {
+		unsafe { bad_shared.free() }
+	}
+	// Find entry 1 offset (just after entry 0: header 12 + 3 varints(0, k0.len, v0.len) + k0 + v0).
+	e1_off := 12 + 1 + uvarint_u32_len(u32(entries[0].key.len)) +
+		uvarint_u32_len(u32(entries[0].val.len)) + entries[0].key.len + entries[0].val.len
+	bad_shared[e1_off] = 127 // shared_len = 127 > entries[0].key.len (~52)
+	if mut dn := decode_leaf_v2_payload(bad_shared) {
+		dn.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_index
+		errors.destroy_error(err)
+	}
+	if mut lr := lookup_leaf_v2_payload(bad_shared, entries[1].key) {
+		lr.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_index
+		errors.destroy_error(err)
+	}
+
+	// (b) Non-zero shared prefix at restart point 0.
+	mut bad_r0 := clone_bytes(good_v2)
+	defer {
+		unsafe { bad_r0.free() }
+	}
+	bad_r0[12] = 1
+	if mut dn := decode_leaf_v2_payload(bad_r0) {
+		dn.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_index
+		errors.destroy_error(err)
+	}
+	if mut lr := lookup_leaf_v2_payload(bad_r0, entries[0].key) {
+		lr.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_index
+		errors.destroy_error(err)
+	}
+
+	// (c) Out-of-order restart offsets in trailer (off[1] = off[0] = 12).
+	mut bad_roffs := clone_bytes(good_v2)
+	defer {
+		unsafe { bad_roffs.free() }
+	}
+	bad_roffs[bad_roffs.len - 4] = 12
+	bad_roffs[bad_roffs.len - 3] = 0
+	bad_roffs[bad_roffs.len - 2] = 0
+	bad_roffs[bad_roffs.len - 1] = 0
+	if mut dn := decode_leaf_v2_payload(bad_roffs) {
+		dn.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_index
+		errors.destroy_error(err)
+	}
+	if mut lr := lookup_leaf_v2_payload(bad_roffs, entries[2].key) {
+		lr.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_index
+		errors.destroy_error(err)
+	}
+
+	// (d) Out-of-order keys across restart blocks ("z" then "a") rejected on EVERY query
+	//     (stored keys, interior miss, exterior < first, exterior > last).
+	mut ooo_entries := []LeafEntry{cap: 2}
+	ooo_entries << LeafEntry{
+		key: bytes_of('z_key')
+		val: bytes_of('v1')
+	}
+	ooo_entries << LeafEntry{
+		key: bytes_of('a_key')
+		val: bytes_of('v2')
+	}
+	defer {
+		for i in 0 .. ooo_entries.len {
+			ooo_entries[i].destroy()
+		}
+		unsafe { ooo_entries.free() }
+	}
+	bad_ooo := encode_leaf_v2_payload(ooo_entries, 1)!
+	defer {
+		unsafe { bad_ooo.free() }
+	}
+	if mut dn := decode_leaf_v2_payload(bad_ooo) {
+		dn.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_index
+		errors.destroy_error(err)
+	}
+	ooo_probes := [bytes_of('a_key'), bytes_of('z_key'), bytes_of('m_key'), bytes_of('000'),
+		bytes_of('zzz')]
+	defer {
+		for i in 0 .. ooo_probes.len {
+			unsafe { ooo_probes[i].free() }
+		}
+		unsafe { ooo_probes.free() }
+	}
+	for i in 0 .. ooo_probes.len {
+		if mut lr := lookup_leaf_v2_payload(bad_ooo, ooo_probes[i]) {
+			lr.destroy()
+			assert false
+		} else {
+			assert errors.code_of(err) == err_corrupt_index
+			errors.destroy_error(err)
+		}
+	}
+
+	// (e) 33-bit varint overflow rejected fail-closed.
+	overflow_buf := [u8(`B`), `T`, `L`, `2`, 1, 0, 1, 0, 1, 0, 0, 0, 0x80, 0x80, 0x80, 0x80, 0x10,
+		12, 0, 0, 0]
+	defer {
+		unsafe { overflow_buf.free() }
+	}
+	if mut dn := decode_leaf_v2_payload(overflow_buf) {
+		dn.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_index
+		errors.destroy_error(err)
+	}
+
+	// 4. Non-monotonic prefix_v2 split regression (512B page, restart_interval=2) AND
+	//    v2 dense tree reopened with plain_v1 config -> put() must succeed cleanly!
+	mut pg_nm := make_mem_pager(512, 64)!
+	defer {
+		pg_nm.destroy()
+	}
+	mut bt_nm := create_bplus_tree(mut pg_nm, BPlusTreeConfig{
+		max_key_bytes:         256
+		max_value_bytes:       128
+		max_entries:           64
+		leaf_encoding:         .prefix_v2
+		leaf_restart_interval: 2
+	})!
+	defer {
+		bt_nm.destroy()
+	}
+	mut kc1 := []u8{len: 221, cap: 221, init: `c`}
+	kc1[220] = `B`
+	mut kc2 := []u8{len: 221, cap: 221, init: `c`}
+	kc2[220] = `C`
+	mut vc2 := []u8{len: 100, cap: 100, init: `x`}
+	mut kd1 := []u8{len: 61, cap: 61, init: `d`}
+	kd1[60] = `D`
+	mut kd2 := []u8{len: 61, cap: 61, init: `d`}
+	kd2[60] = `E`
+	mut vd := []u8{len: 20, cap: 20, init: `y`}
+	ka_s := bytes_of('a')
+	defer {
+		unsafe {
+			kc1.free()
+			kc2.free()
+			vc2.free()
+			kd1.free()
+			kd2.free()
+			vd.free()
+			ka_s.free()
+		}
+	}
+	bt_nm.put(mut pg_nm, kc1, []u8{})!
+	bt_nm.put(mut pg_nm, kc2, vc2)!
+	bt_nm.put(mut pg_nm, kd1, vd)!
+	bt_nm.put(mut pg_nm, kd2, vd)!
+	bt_nm.put(mut pg_nm, ka_s, []u8{})!
+	assert bt_nm.len() == 5
+	mut ga_s := bt_nm.get(mut pg_nm, ka_s)!
+	assert ga_s.is_found()
+	ga_s.destroy()
+	mut gc2 := bt_nm.get(mut pg_nm, kc2)!
+	assert gc2.is_found() && pages.equal_bytes(gc2.value_view(), vc2)
+	gc2.destroy()
+
+	// Reopen dense v2 tree under plain_v1 config and insert a new key -> must succeed via fallback!
+	mut pg_dv := make_mem_pager(512, 64)!
+	defer {
+		pg_dv.destroy()
+	}
+	mut bt_dv := create_bplus_tree(mut pg_dv, BPlusTreeConfig{
+		max_key_bytes:         128
+		max_value_bytes:       32
+		max_entries:           128
+		leaf_encoding:         .prefix_v2
+		leaf_restart_interval: 16
+	})!
+	defer {
+		bt_dv.destroy()
+	}
+	for i in 0 .. 40 {
+		kb := make_url_test_key(i)
+		bt_dv.put(mut pg_dv, kb, []u8{})!
+		unsafe { kb.free() }
+	}
+	mut bt_dv_as_v1 := open_bplus_tree(mut pg_dv, bt_dv.meta_page_id(), BPlusTreeConfig{
+		max_key_bytes:   128
+		max_value_bytes: 32
+		max_entries:     128
+		leaf_encoding:   .plain_v1
+	})!
+	defer {
+		bt_dv_as_v1.destroy()
+	}
+	k41 := make_url_test_key(41)
+	defer {
+		unsafe { k41.free() }
+	}
+	bt_dv_as_v1.put(mut pg_dv, k41, []u8{})!
+	assert bt_dv_as_v1.len() == 41
+	mut g41 := bt_dv_as_v1.get(mut pg_dv, k41)!
+	assert g41.is_found()
+	g41.destroy()
+}
+
+fn assert_file_absent(p string) {
+	exists := idx_file_exists(p) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert !exists
+}
+
+fn test_lsm_leveled_compaction_tombstones_overlap_and_crash_recovery() ! {
+	// 1. Fail-closed leveled config validation.
+	bad_lev := [
+		LsmConfig{
+			memtable_max_entries: 8
+			memtable_max_bytes:   1024
+			max_key_bytes:        64
+			max_value_bytes:      64
+			max_levels:           4
+			max_snapshots:        4
+			durability:           .memory_only
+			checksum:             .crc32c
+			compaction_policy:    .unset
+		},
+		LsmConfig{
+			memtable_max_entries:  8
+			memtable_max_bytes:    1024
+			max_key_bytes:         64
+			max_value_bytes:       64
+			max_levels:            4
+			max_snapshots:         4
+			durability:            .memory_only
+			checksum:              .crc32c
+			compaction_policy:     .full_merge
+			l0_compaction_trigger: 4
+		},
+		LsmConfig{
+			memtable_max_entries:  8
+			memtable_max_bytes:    1024
+			max_key_bytes:         64
+			max_value_bytes:       64
+			max_levels:            1
+			max_snapshots:         4
+			durability:            .memory_only
+			checksum:              .crc32c
+			compaction_policy:     .leveled
+			l0_compaction_trigger: 2
+			level_base_bytes:      512
+			level_size_multiplier: 2
+			target_run_bytes:      256
+		},
+		LsmConfig{
+			memtable_max_entries:  8
+			memtable_max_bytes:    1024
+			max_key_bytes:         64
+			max_value_bytes:       64
+			max_levels:            3
+			max_snapshots:         4
+			durability:            .memory_only
+			checksum:              .crc32c
+			compaction_policy:     .leveled
+			l0_compaction_trigger: 2
+			level_base_bytes:      512
+			level_size_multiplier: 2
+			target_run_bytes:      1024
+		},
+		LsmConfig{
+			memtable_max_entries: 8
+			memtable_max_bytes:   1024
+			max_key_bytes:        64
+			max_value_bytes:      64
+			max_levels:           257
+			max_snapshots:        4
+			durability:           .memory_only
+			checksum:             .crc32c
+		},
+	]
+	defer {
+		unsafe { bad_lev.free() }
+	}
+	for c in bad_lev {
+		if _ := open_lsm_memory(c) {
+			assert false
+		} else {
+			assert errors.code_of(err) == err_invalid_config
+			errors.destroy_error(err)
+		}
+	}
+
+	// 2. Directory-backed leveled compaction: tombstone safety vs uncompacted deeper runs,
+	//    bounded budget, and crash recovery at output-SST and Manifest cut points.
+	base_tmp := os.temp_dir()
+	tmp_dir := '${base_tmp}${os.path_separator}radoxv_storage_leveled_${os.getpid()}'
+	unsafe { base_tmp.free() }
+	idx_ensure_dir(tmp_dir) or {
+		unsafe { tmp_dir.free() }
+		return err
+	}
+	mpath := '${tmp_dir}${os.path_separator}MANIFEST'
+	mtmp := '${tmp_dir}${os.path_separator}MANIFEST.tmp'
+	lpath := '${tmp_dir}${os.path_separator}lsm.lock'
+	defer {
+		for tid in 1 .. 120 {
+			sp := sst_path_owned(tmp_dir, u64(tid))
+			idx_remove_file(sp)
+			unsafe { sp.free() }
+		}
+		idx_remove_file(mtmp)
+		idx_remove_file(mpath)
+		idx_remove_file(lpath)
+		unsafe {
+			mtmp.free()
+			mpath.free()
+			lpath.free()
+		}
+		os.rmdir(tmp_dir) or { errors.destroy_error(err) }
+		unsafe { tmp_dir.free() }
+	}
+
+	lev_cfg := LsmConfig{
+		memtable_max_entries:  8
+		memtable_max_bytes:    4096
+		max_key_bytes:         64
+		max_value_bytes:       64
+		max_levels:            3
+		max_snapshots:         8
+		durability:            .fsync_data
+		checksum:              .crc32c
+		bloom_policy:          .blocked_64b
+		bloom_bits_per_key:    10
+		compaction_policy:     .leveled
+		l0_compaction_trigger: 2
+		level_base_bytes:      600
+		level_size_multiplier: 4
+		target_run_bytes:      300
+	}
+	mut lsm := open_lsm_dir(tmp_dir, lev_cfg)!
+
+	// Seed 24 keys (k00..k23) and compact down so runs populate L2!
+	for i in 0 .. 24 {
+		kb := numbered_key(i)
+		vb := numbered_val(i)
+		lsm.put(kb, vb)!
+		unsafe {
+			kb.free()
+			vb.free()
+		}
+	}
+	_ = lsm.flush_memtable()!
+	for {
+		rep := lsm.compact(resources.unlimited_limit())!
+		if rep.runs_merged == 0 {
+			break
+		}
+	}
+	assert lsm.level_run_count(2) >= 1
+
+	// Pick a key currently stored in L2 and delete it in L0, then compact ONLY L0 -> L1!
+	// Tombstone MUST be preserved against the uncompacted L2 run (ZERO key resurrection!).
+	mut target_k := []u8{}
+	for i in 0 .. lsm.runs.len {
+		if lsm.runs[i].level == 2 && lsm.runs[i].entries.len > 0 {
+			target_k = clone_bytes(lsm.runs[i].entries[0].key)
+			break
+		}
+	}
+	assert target_k.len > 0
+	defer {
+		unsafe { target_k.free() }
+	}
+	lsm.delete(target_k)!
+	_ = lsm.flush_memtable()!
+	// Flush a second disjoint run at L0 so l0_compaction_trigger=2 fires L0->L1.
+	k_hi := numbered_key(99)
+	v_hi := numbered_val(99)
+	lsm.put(k_hi, v_hi)!
+	unsafe {
+		k_hi.free()
+		v_hi.free()
+	}
+	_ = lsm.flush_memtable()!
+
+	// First test finite budget too small -> rejected atomically without mutating runs.
+	runs_before_fail := lsm.run_count()
+	if _ := lsm.compact(resources.finite_limit(1)) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_budget_exceeded
+		errors.destroy_error(err)
+	}
+	assert lsm.run_count() == runs_before_fail
+
+	// Inject write fault during leveled compaction -> rejected atomically.
+	lsm.set_fault(pages.FaultSpec{
+		kind:      .io_write_error
+		lifetime:  .one_shot
+		after_ops: 1
+	})!
+	if _ := lsm.compact(resources.unlimited_limit()) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_io_failed
+		errors.destroy_error(err)
+	}
+	lsm.clear_fault()
+	assert lsm.run_count() == runs_before_fail
+
+	// Inject manifest torn_write during leveled compaction -> old runs & manifest survive intact.
+	lsm.manifest.set_fault(pages.FaultSpec{
+		kind:       .torn_write
+		lifetime:   .one_shot
+		after_ops:  1
+		torn_bytes: 12
+	})!
+	if _ := lsm.compact(resources.unlimited_limit()) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_io_failed
+		errors.destroy_error(err)
+	}
+	lsm.clear_fault()
+	assert lsm.run_count() == runs_before_fail
+
+	// Now execute leveled compaction cleanly until L0 drains into L1:
+	// tombstone for target_k MUST be preserved against uncompacted L2!
+	mut preserved_total := u64(0)
+	for {
+		rep_l0 := lsm.compact(resources.unlimited_limit())!
+		preserved_total += rep_l0.tombstones_preserved
+		if rep_l0.runs_merged == 0 {
+			break
+		}
+	}
+	assert preserved_total >= 1
+	assert lsm.level_run_count(2) >= 1
+	mut got_del := lsm.get(target_k)!
+	assert !got_del.is_found()
+	got_del.destroy()
+	lsm.close()!
+	lsm.destroy()
+
+	// Reopen from disk and confirm target_k did NOT resurrect from uncompacted L2 run!
+	mut lsm2 := open_lsm_dir(tmp_dir, lev_cfg)!
+	defer {
+		lsm2.destroy()
+	}
+	mut got_re := lsm2.get(target_k)!
+	assert !got_re.is_found()
+	got_re.destroy()
+	// Full compact_all down to bottommost level with 0 snapshots drops the tombstone cleanly.
+	rep_all := lsm2.compact_all(resources.unlimited_limit())!
+	assert rep_all.tombstones_dropped >= 1
+	mut got_final := lsm2.get(target_k)!
+	assert !got_final.is_found()
+	got_final.destroy()
+	next_tid_after := lsm2.next_table_id
+	lsm2.close()!
+	lsm2.destroy()
+
+	// Plant an orphan SST at next_table_id + stale MANIFEST.tmp (simulating hard crash before rename);
+	// open_lsm_dir must sweep both so subsequent flushes and multi-chunk leveled compactions succeed!
+	orphan_p := sst_path_owned(tmp_dir, next_tid_after)
+	defer {
+		unsafe { orphan_p.free() }
+	}
+	junk := [u8(`j`), `u`, `n`, `k`]
+	defer {
+		unsafe { junk.free() }
+	}
+	idx_write_file_sync(orphan_p, junk, .buffered_write)!
+	idx_write_file_sync(mtmp, junk, .buffered_write)!
+	mut lsm3 := open_lsm_dir(tmp_dir, lev_cfg)!
+	defer {
+		lsm3.destroy()
+	}
+	assert_file_absent(orphan_p)
+	assert_file_absent(mtmp)
+	k_post := numbered_key(77)
+	v_post := numbered_val(77)
+	defer {
+		unsafe {
+			k_post.free()
+			v_post.free()
+		}
+	}
+	lsm3.put(k_post, v_post)!
+	_ = lsm3.flush_memtable()!
+	mut gp := lsm3.get(k_post)!
+	assert gp.is_found() && pages.equal_bytes(gp.value_view(), v_post)
+	gp.destroy()
+	lsm3.close()!
 }

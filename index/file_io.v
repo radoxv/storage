@@ -303,10 +303,16 @@ $if !windows {
 					continue
 				}
 				C.close(fd)
+				if create_new {
+					C.unlink(&char(cpath.data))
+				}
 				return errors.new_literal(err_io_failed, .unavailable, 'write failed')
 			}
 			if n == 0 {
 				C.close(fd)
+				if create_new {
+					C.unlink(&char(cpath.data))
+				}
 				return errors.new_literal(err_io_failed, .unavailable, 'short write')
 			}
 			done += int(n)
@@ -314,15 +320,24 @@ $if !windows {
 		if dur == .fsync_data {
 			if C.fdatasync(fd) != 0 {
 				C.close(fd)
+				if create_new {
+					C.unlink(&char(cpath.data))
+				}
 				return errors.new_literal(err_io_failed, .unavailable, 'fdatasync failed')
 			}
 		} else if dur == .fsync_full {
 			if C.fsync(fd) != 0 {
 				C.close(fd)
+				if create_new {
+					C.unlink(&char(cpath.data))
+				}
 				return errors.new_literal(err_io_failed, .unavailable, 'fsync failed')
 			}
 		}
 		if C.close(fd) != 0 {
+			if create_new {
+				C.unlink(&char(cpath.data))
+			}
 			return errors.new_literal(err_io_failed, .unavailable, 'close failed')
 		}
 	}
@@ -497,6 +512,9 @@ fn idx_write_file_sync_mode(path string, data []u8, dur pages.DurabilityMode, cr
 			if !C.WriteFile(h, unsafe { &u8(data.data) + done }, u32(data.len - done),
 				&wrote, unsafe { nil }) || wrote == 0 {
 				C.CloseHandle(h)
+				if create_new {
+					C.DeleteFileW(&u16(w.data))
+				}
 				return errors.new_literal(err_io_failed, .unavailable, 'WriteFile failed')
 			}
 			done += int(wrote)
@@ -504,11 +522,70 @@ fn idx_write_file_sync_mode(path string, data []u8, dur pages.DurabilityMode, cr
 		if dur == .fsync_data || dur == .fsync_full {
 			if !C.FlushFileBuffers(h) {
 				C.CloseHandle(h)
+				if create_new {
+					C.DeleteFileW(&u16(w.data))
+				}
 				return errors.new_literal(err_io_failed, .unavailable, 'FlushFileBuffers failed')
 			}
 		}
 		if !C.CloseHandle(h) {
+			if create_new {
+				C.DeleteFileW(&u16(w.data))
+			}
 			return errors.new_literal(err_io_failed, .unavailable, 'CloseHandle failed')
+		}
+	}
+}
+
+fn parse_sst_filename_id(name string) (u64, bool) {
+	// Matches exact "sst_<digits>.lsst" (minimum 10 bytes: "sst_0.lsst").
+	if name.len < 10 {
+		return u64(0), false
+	}
+	if name[0] != `s` || name[1] != `s` || name[2] != `t` || name[3] != `_` {
+		return u64(0), false
+	}
+	end := name.len - 5
+	if name[end] != `.` || name[end + 1] != `l` || name[end + 2] != `s`
+		|| name[end + 3] != `s` || name[end + 4] != `t` {
+		return u64(0), false
+	}
+	mut val := u64(0)
+	for i := 4; i < end; i++ {
+		c := name[i]
+		if c < `0` || c > `9` {
+			return u64(0), false
+		}
+		digit := u64(c - `0`)
+		if val > (max_u64 - digit) / 10 {
+			return u64(0), false
+		}
+		val = val * 10 + digit
+	}
+	return val, true
+}
+
+fn idx_sweep_orphan_ssts(dir_path string, live_table_ids []u64) {
+	entries := os.ls(dir_path) or {
+		errors.destroy_error(err)
+		return
+	}
+	defer {
+		unsafe { entries.free() }
+	}
+	for i in 0 .. entries.len {
+		name := entries[i]
+		if name == 'MANIFEST.tmp' {
+			p := join_path_owned(dir_path, name)
+			idx_remove_file(p)
+			unsafe { p.free() }
+			continue
+		}
+		tid, is_sst := parse_sst_filename_id(name)
+		if is_sst && !contains_u64(live_table_ids, tid) {
+			p := join_path_owned(dir_path, name)
+			idx_remove_file(p)
+			unsafe { p.free() }
 		}
 	}
 }

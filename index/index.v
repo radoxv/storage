@@ -9,12 +9,14 @@ import base.errors
 import codec
 import storage.pages
 
-// Binary framing constants for SMNF manifest and LSST run files.
+// Binary framing constants for SMNF manifest, LSST run files, and BTL2 prefix-coded leaves.
 pub const manifest_magic = [u8(`S`), `M`, `N`, `F`]!
 pub const manifest_format_version = u16(1)
 pub const manifest_header_bytes = 32
 pub const sstable_magic = [u8(`L`), `S`, `S`, `T`]!
 pub const sstable_format_version = u16(1)
+pub const sstable_format_version_v2 = u16(2)
+pub const btree_leaf_v2_magic = [u8(`B`), `T`, `L`, `2`]!
 
 // Local stable error codes for module storage.index (40400..40499).
 pub const err_invalid_config = 40401
@@ -151,18 +153,36 @@ pub fn (mut e IndexEntry) destroy() {
 	e.val = []u8{}
 }
 
-// BPlusTreeConfig configures key/value size limits and max entry count for a BPlusTree.
-pub struct BPlusTreeConfig {
-pub:
-	max_key_bytes   int
-	max_value_bytes int
-	max_entries     u64
+// LeafEncoding selects the BPlusTree leaf page binary format.
+// Zero value .unset fails closed in BPlusTreeConfig.validate().
+pub enum LeafEncoding {
+	unset
+	plain_v1
+	prefix_v2
 }
 
-// validate verifies that all BPlusTreeConfig limits are strictly positive.
+// BPlusTreeConfig configures key/value size limits, entry ceiling, and leaf page encoding.
+pub struct BPlusTreeConfig {
+pub:
+	max_key_bytes         int
+	max_value_bytes       int
+	max_entries           u64
+	leaf_encoding         LeafEncoding = .plain_v1
+	leaf_restart_interval int
+}
+
+// validate verifies that all BPlusTreeConfig limits and encoding settings are valid.
 pub fn (c BPlusTreeConfig) validate() ! {
-	if c.max_key_bytes <= 0 || c.max_value_bytes <= 0 || c.max_entries == 0 {
+	if c.max_key_bytes <= 0 || c.max_value_bytes <= 0 || c.max_entries == 0
+		|| c.leaf_encoding == .unset {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid bplus tree config')
+	}
+	if c.leaf_encoding == .plain_v1 && c.leaf_restart_interval != 0 {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'leaf_restart_interval requires prefix_v2 leaf encoding')
+	}
+	if c.leaf_encoding == .prefix_v2
+		&& (c.leaf_restart_interval <= 0 || c.leaf_restart_interval > 65535) {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'prefix_v2 requires explicit leaf_restart_interval in 1..65535')
 	}
 }
 
@@ -331,28 +351,83 @@ pub fn (mut m Manifest) close() ! {
 	m.closed = true
 }
 
-// LsmConfig configures a budgeted LsmTree with explicit memtable, level, and snapshot ceilings.
+// BloomPolicy selects whether LSST runs embed a 64-byte cache-line blocked Bloom filter.
+// Zero value .unset fails closed in LsmConfig.validate().
+pub enum BloomPolicy {
+	unset
+	disabled
+	blocked_64b
+}
+
+// CompactionPolicy selects the LsmTree compaction strategy.
+// Zero value .unset fails closed in LsmConfig.validate().
+pub enum CompactionPolicy {
+	unset
+	full_merge
+	leveled
+}
+
+// LsmConfig configures a budgeted LsmTree with explicit memtable, level, snapshot,
+// optional Bloom filter, and compaction policy ceilings.
 pub struct LsmConfig {
 pub:
-	memtable_max_entries int
-	memtable_max_bytes   u64
-	max_key_bytes        int
-	max_value_bytes      int
-	max_levels           int
-	max_snapshots        int
-	durability           pages.DurabilityMode
-	checksum             codec.ChecksumPolicy
+	memtable_max_entries  int
+	memtable_max_bytes    u64
+	max_key_bytes         int
+	max_value_bytes       int
+	max_levels            int
+	max_snapshots         int
+	durability            pages.DurabilityMode
+	checksum              codec.ChecksumPolicy
+	bloom_policy          BloomPolicy = .disabled
+	bloom_bits_per_key    int
+	compaction_policy     CompactionPolicy = .full_merge
+	l0_compaction_trigger int
+	level_base_bytes      u64
+	level_size_multiplier int
+	target_run_bytes      u64
 }
 
 // validate verifies LsmConfig limits and explicit policies.
 pub fn (c LsmConfig) validate() ! {
-	if c.durability == .unset || c.checksum == .unset {
+	if c.durability == .unset || c.checksum == .unset || c.bloom_policy == .unset
+		|| c.compaction_policy == .unset {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'lsm policies must not be unset')
 	}
 	if c.memtable_max_entries <= 0 || c.memtable_max_bytes == 0 || c.max_key_bytes <= 0
-		|| c.max_value_bytes <= 0 || c.max_levels <= 0 || c.max_snapshots <= 0 {
+		|| c.max_value_bytes <= 0 || c.max_levels <= 0 || c.max_levels > 256 || c.max_snapshots <= 0 {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid lsm limits')
 	}
+	if c.bloom_policy == .disabled && c.bloom_bits_per_key != 0 {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'bloom_bits_per_key requires blocked_64b bloom policy')
+	}
+	if c.bloom_policy == .blocked_64b && (c.bloom_bits_per_key < 4 || c.bloom_bits_per_key > 64) {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'bloom_bits_per_key must be in 4..64')
+	}
+	if c.compaction_policy == .full_merge
+		&& (c.l0_compaction_trigger != 0 || c.level_base_bytes != 0
+			|| c.level_size_multiplier != 0 || c.target_run_bytes != 0) {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'leveled parameters require leveled compaction policy')
+	}
+	if c.compaction_policy == .leveled {
+		if c.max_levels < 2 || c.l0_compaction_trigger < 2 || c.level_base_bytes == 0
+			|| c.level_size_multiplier < 2 || c.target_run_bytes == 0
+			|| c.target_run_bytes > c.level_base_bytes {
+			return errors.new_literal(err_invalid_config, .invalid_input, 'invalid leveled compaction config')
+		}
+	}
+}
+
+// LsmStats captures run occupancy, Bloom filter efficiency, and compaction I/O counters.
+pub struct LsmStats {
+pub:
+	run_count         int
+	total_run_bytes   u64
+	bloom_bytes       u64
+	bloom_rejects     u64
+	run_lookups       u64
+	compaction_reads  u64
+	compaction_writes u64
 }
 
 // LsmSnapshot is an opaque pinned point-in-time snapshot token for an LsmTree.
@@ -384,29 +459,67 @@ pub:
 }
 
 // LsmTree is a single-owner LSM index supporting in-memory or directory/Manifest-backed
-// persistence, tombstones, pinned snapshots, and budgeted compaction.
+// persistence, tombstones, pinned snapshots, blocked Bloom filters, and budgeted/leveled compaction.
 pub struct LsmTree {
 mut:
-	cfg           LsmConfig
-	closed        bool
-	fenced        bool
-	initialized   bool
-	tree_id       u64
-	is_dir        bool
-	dir_path      string
-	dir_lock      DirLock
-	manifest      Manifest
-	next_seq      u64
-	next_table_id u64
-	next_snap_id  u64
-	memtable      []LsmEntry
-	mem_bytes     u64
-	runs          []LsmRun
-	snapshots     []LsmSnapshotState
-	fault_active  bool
-	fault         pages.FaultSpec
-	write_ops     u64
-	sync_ops      u64
+	cfg               LsmConfig
+	closed            bool
+	fenced            bool
+	initialized       bool
+	tree_id           u64
+	is_dir            bool
+	dir_path          string
+	dir_lock          DirLock
+	manifest          Manifest
+	next_seq          u64
+	next_table_id     u64
+	next_snap_id      u64
+	memtable          []LsmEntry
+	mem_bytes         u64
+	runs              []LsmRun
+	level_starts      []int
+	level_ends        []int
+	level_disjoint    []bool
+	snapshots         []LsmSnapshotState
+	fault_active      bool
+	fault             pages.FaultSpec
+	write_ops         u64
+	sync_ops          u64
+	bloom_rejects     u64
+	run_lookups       u64
+	compaction_reads  u64
+	compaction_writes u64
+}
+
+// stats returns descriptive run occupancy, Bloom filter, and compaction I/O counters.
+pub fn (l &LsmTree) stats() LsmStats {
+	if !l.initialized {
+		return LsmStats{}
+	}
+	mut total_b := u64(0)
+	mut bloom_b := u64(0)
+	for i in 0 .. l.runs.len {
+		total_b += l.runs[i].byte_size
+		bloom_b += u64(l.runs[i].bloom.words.len) * 8
+	}
+	return LsmStats{
+		run_count:         l.runs.len
+		total_run_bytes:   total_b
+		bloom_bytes:       bloom_b
+		bloom_rejects:     l.bloom_rejects
+		run_lookups:       l.run_lookups
+		compaction_reads:  l.compaction_reads
+		compaction_writes: l.compaction_writes
+	}
+}
+
+// level_run_count returns the number of runs currently indexed at level.
+pub fn (l &LsmTree) level_run_count(level int) int {
+	if !l.initialized || level < 0 || level >= l.cfg.max_levels
+		|| level >= l.level_starts.len || level >= l.level_ends.len {
+		return 0
+	}
+	return l.level_ends[level] - l.level_starts[level]
 }
 
 // clear_fault clears any active fault specification on l.

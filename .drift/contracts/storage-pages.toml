@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "storage-pages"
-intent = "Verify RFC 3720 CRC32C exact digest and bit-flip detection, page-ID swap detection, torn-write corruption detection, WAL-before-page LSN enforcement, FreePageMap exhaustion/double-free safety, Clock BufferPool pin protection with generational FrameHandles and write-through WAL enforcement, and unset/zero-value fail-closed in storage.pages."
+intent = "Verify RFC 3720 CRC32C exact digest and bit-flip detection, page-ID swap detection, torn-write corruption detection, WAL-before-page LSN enforcement, FreePageMap exhaustion/double-free safety, Clock and CLOCK-Pro BufferPool pin protection with generational FrameHandles and write-through WAL enforcement, and unset/zero-value fail-closed in storage.pages."
 
 [use]
 profile = "storage-api@1"
@@ -127,6 +127,21 @@ then.category = "unavailable"
 then.int_output = 2
 then.text_output = "pinned_p1"
 then.bool_output = true
+
+[cases.buffer-pool-clock-pro-pin-wal-and-unset-policy]
+at = ["unit"]
+writes = []
+when.operation = "pool_clock_pro"
+when.int_limit = 2
+when.text_arg = "cp_p1"
+then.ok = false
+then.error_code = "40207"
+then.category = "unavailable"
+then.int_output = 40201
+then.int_secondary = 40213
+then.bool_output = true
+then.bool_secondary = true
+then.text_output = "cp_p1"
 
 [approval]
 behavior_ref = "dr2b:22a15bbbb7ef"

@@ -4,6 +4,13 @@ User-visible changes, newest release first.
 
 ## [Unreleased]
 
+## 0.2.0
+
+- **`storage.index`:** add opt-in 64-byte cache-line blocked Bloom filters (`BloomPolicy.blocked_64b`, `bloom_bits_per_key`) persisted in `LSST` v2 runs with dedicated CRC32C protection and full `LSST` v1 backward-compatible reopening, accelerating negative point lookups with zero false negatives across live keys, tombstones, and pinned snapshots.
+- **`storage.index`:** add opt-in prefix front-coded B+tree leaves (`LeafEncoding.prefix_v2`, `leaf_restart_interval`) in `BTL2` format with `O(log R)` restart-point binary search on `get()`, full v1 leaf backward-compatible reading, restart-shift-safe `remove()`, and fail-closed structural validation.
+- **`storage.index`:** add opt-in overlap-aware leveled compaction (`CompactionPolicy.leveled`, `l0_compaction_trigger`, `level_base_bytes`, `level_size_multiplier`, `target_run_bytes`), verified-disjoint per-level binary search in lookups, `compact_all()`, `stats()`, and `level_run_count()`, preserving tombstones against uncompacted older runs and enforcing multi-file crash-safe atomic Manifest switching.
+- **`storage.pages`:** add opt-in CLOCK-Pro page replacement (`ReplacementPolicy.clock_pro`, `BufferPool.replacement_policy()`) with preallocated ghost history while preserving pin protection (`err_pool_pinned`), `dirty_flush_policy`, strict WAL LSN ordering (`err_wal_order_violation`), atomic failed-miss rollback, and idempotent teardown.
+
 ## 0.1.5
 
 - **`storage.index`:** replace full-clone sort during `LsmTree.compact` with a streaming O(log K) k-way loser-tree merge over sorted run cursors, eliminating duplicate entry cloning while preserving version precedence, tombstones, snapshot visibility, and error atomicity.

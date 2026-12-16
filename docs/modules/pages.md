@@ -22,9 +22,11 @@
    `inspect_file_mapped` (`memory.mapped.Mapping` unmapped before return).
 3. **Free-Page Bitmap:** `FreePageMap` backed by `collections.bitset.BitSet`,
    guaranteeing zero double allocation and fail-closed `err_double_free`.
-4. **Pinned Clock Buffer Pool:** `BufferPool` with generational `FrameHandle`
-   pin tokens, Clock eviction skipping all pinned frames, WAL-checked dirty
-   eviction and `.write_through` dirty unpinning, and `pager_id` binding.
+4. **Pinned Clock / CLOCK-Pro Buffer Pool:** `BufferPool` with generational
+   `FrameHandle` pin tokens, selectable `ReplacementPolicy` (`.clock` default
+   or opt-in `.clock_pro` scan-resistant replacement with preallocated ghost
+   history), pin-protected eviction skipping all pinned frames, WAL-checked
+   dirty eviction and `.write_through` dirty unpinning, and `pager_id` binding.
 
 ## 2. On-Disk Page Binary Format (`STPG`, 32-Byte Header, Little-Endian)
 
@@ -73,6 +75,7 @@ pub enum DurabilityMode { unset, memory_only, buffered_write, fsync_data, fsync_
 pub fn durability_rank(m DurabilityMode) int
 pub enum PageKind { unset, free_page, data_page, index_leaf, index_internal, meta_page, overflow_page }
 pub enum DirtyFlushPolicy { unset, write_back, write_through }
+pub enum ReplacementPolicy { unset, clock, clock_pro }
 pub enum FaultKind { unset, disk_full, io_read_error, io_write_error, io_sync_error, torn_write, corrupt_byte }
 pub enum FaultLifetime { unset, one_shot, sticky }
 
@@ -175,6 +178,7 @@ pub fn (mut bp BufferPool) flush_all(mut pager Pager, durable_wal_lsn u64) !
 pub fn (mut bp BufferPool) invalidate(id PageId) !
 pub fn (bp &BufferPool) min_dirty_lsn() u64
 pub fn (bp &BufferPool) is_resident(id PageId) bool
+pub fn (bp &BufferPool) replacement_policy() ReplacementPolicy
 pub fn (bp &BufferPool) stats() BufferPoolStats
 pub fn (mut bp BufferPool) destroy()
 ```
