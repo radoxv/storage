@@ -849,7 +849,7 @@ pub fn open_file(path string, cfg PagerConfig) !Pager {
 		is_mem:      false
 		mem_buf:     []u8{}
 		scratch:     scratch
-		file_path:   path
+		file_path:   path.clone()
 		file_len:    file_sz
 		fd:          fd
 		win_handle:  win_h
@@ -927,18 +927,18 @@ pub fn open_memory_from_bytes(raw []u8, cfg PagerConfig) !Pager {
 			unsafe { alloc_gens.free() }
 		}
 	}
-	num_slots := (raw.len + cfg.page_size - 1) / cfg.page_size
+	num_slots := int((u64(raw.len) + u64(cfg.page_size) - 1) / u64(cfg.page_size))
 	for slot in 0 .. num_slots {
-		off := slot * cfg.page_size
+		off := u64(slot) * u64(cfg.page_size)
 		pid := PageId{
 			id: u64(slot + 1)
 		}
-		if off + cfg.page_size > raw.len {
+		if off + u64(cfg.page_size) > u64(raw.len) {
 			fm.mark_allocated(pid)!
 			alloc_gens[slot] = 1
 			continue
 		}
-		slot_slice := raw[off..off + cfg.page_size]
+		slot_slice := raw[int(off)..int(off) + cfg.page_size]
 		if !is_slot_all_zeros(slot_slice)
 			&& !is_slot_explicit_free_page(slot_slice, cfg.page_size, pid, cfg.checksum) {
 			fm.mark_allocated(pid)!
@@ -1156,7 +1156,7 @@ pub fn (mut p Pager) free_page(id PageId) ! {
 			p.scratch[i] = 0
 		}
 		raw_sz := p.raw_size_bytes()
-		if u64(p.cfg.page_size) <= raw_sz && off <= raw_sz - u64(p.cfg.page_size) {
+		if off < raw_sz {
 			p.write_scratch_with_faults(off)!
 		}
 	} else {
@@ -1350,5 +1350,9 @@ pub fn (mut p Pager) destroy() {
 		unsafe { p.scratch.free() }
 	}
 	p.scratch = []u8{}
+	if p.file_path.len > 0 {
+		unsafe { p.file_path.free() }
+		p.file_path = ''
+	}
 	p.file_len = 0
 }

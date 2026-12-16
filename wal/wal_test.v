@@ -1062,3 +1062,377 @@ fn test_wal_abort_all_active_releases_locks() ! {
 	})!
 	_ = w.append_commit(2)!
 }
+
+fn test_wal_file_path_owned_after_caller_frees_path_before_checkpoint() ! {
+	ctx := bctx.background()
+	tmp_dir := os.temp_dir()
+	defer {
+		unsafe { tmp_dir.free() }
+	}
+	mut path := '${tmp_dir}${os.path_separator}radoxv_storage_wal_path_uaf_${os.getpid()}.wal'
+	clean_path := path.clone()
+	defer {
+		if os.exists(clean_path) {
+			os.rm(clean_path) or { errors.destroy_error(err) }
+		}
+		unsafe { clean_path.free() }
+	}
+	if os.exists(clean_path) {
+		os.rm(clean_path) or { errors.destroy_error(err) }
+	}
+
+	cfg := WalConfig{
+		durability:       .fsync_data
+		checksum:         .crc32c
+		recovery:         .strict_fail
+		max_record_bytes: 2048
+		max_wal_bytes:    32768
+	}
+	mut w := open_file(path, 0, cfg)!
+	defer {
+		w.destroy()
+	}
+	// Caller releases path under -gc none before checkpoint() performs atomic replace.
+	unsafe { path.free() }
+
+	mut pg := pages.open_memory(mem_pager_cfg(512, 8))!
+	defer {
+		pg.destroy()
+	}
+	p1 := pg.allocate_page(.data_page)!
+	v1 := bytes_from_str('ok')
+	defer {
+		unsafe { v1.free() }
+	}
+	_ = w.append_begin(1)!
+	_ = w.append_page_write(1, PageWriteDesc{
+		page_id:        p1
+		page_kind:      .data_page
+		before_existed: true
+		before_image:   []u8{}
+		after_image:    v1
+	})!
+	l3 := w.append_commit(1)!
+	cr := w.checkpoint(&ctx, mut pg, l3, 0)!
+	assert cr.checkpoint_lsn.raw() == l3.raw()
+}
+
+fn test_wal_checkpoint_protects_aborted_unrecovered_undo_and_no_floor_regression() ! {
+	ctx := bctx.background()
+	mut pg := pages.open_memory(mem_pager_cfg(512, 8))!
+	defer {
+		pg.destroy()
+	}
+	mut w := open_memory(mem_wal_cfg(2048, 32768, .strict_fail))!
+	defer {
+		w.destroy()
+	}
+	p1 := pg.allocate_page(.data_page)!
+	p2 := pg.allocate_page(.data_page)!
+	orig1 := bytes_from_str('orig1')
+	orig2 := bytes_from_str('orig2')
+	dirty1 := bytes_from_str('dirty1')
+	dirty2 := bytes_from_str('dirty2')
+	defer {
+		unsafe {
+			orig1.free()
+			orig2.free()
+			dirty1.free()
+			dirty2.free()
+		}
+	}
+	mut page1 := pages.new_page(p1, .data_page, 512)!
+	defer {
+		page1.destroy()
+	}
+	page1.set_payload(orig1, 0)!
+	pg.write_page(&page1)!
+	mut page2 := pages.new_page(p2, .data_page, 512)!
+	defer {
+		page2.destroy()
+	}
+	page2.set_payload(orig2, 0)!
+	pg.write_page(&page2)!
+
+	// Tx 1 writes TWO dirty pages to pager and aborts WITHOUT running recover() yet.
+	l1 := w.append_begin(1)!
+	l2 := w.append_page_write(1, PageWriteDesc{
+		page_id:        p1
+		page_kind:      .data_page
+		before_existed: true
+		before_image:   orig1
+		after_image:    dirty1
+	})!
+	l3 := w.append_page_write(1, PageWriteDesc{
+		page_id:        p2
+		page_kind:      .data_page
+		before_existed: true
+		before_image:   orig2
+		after_image:    dirty2
+	})!
+	l4 := w.append_abort(1)!
+	w.flush_to(l4)!
+	page1.set_payload(dirty1, l2.raw())!
+	pg.write_page(&page1)!
+	page2.set_payload(dirty2, l3.raw())!
+	pg.write_page(&page2)!
+
+	// BOTH partial truncation (retain=l3) AND full truncation (retain=l4) MUST fail closed
+	// with err_checkpoint_unsafe until recover() writes CLRs and restores the dirty pages!
+	if _ := w.checkpoint(&ctx, mut pg, l3, 0) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_checkpoint_unsafe
+		errors.destroy_error(err)
+	}
+	if _ := w.checkpoint(&ctx, mut pg, l4, 0) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_checkpoint_unsafe
+		errors.destroy_error(err)
+	}
+
+	// Running recover() writes 2 CLRs and restores BOTH original pages cleanly.
+	st := recover(&ctx, mut w, mut pg)!
+	assert st.undo_applied == 2
+	assert st.clrs_written == 2
+	mut r1 := pg.read_page(p1)!
+	defer {
+		r1.destroy()
+	}
+	mut r2 := pg.read_page(p2)!
+	defer {
+		r2.destroy()
+	}
+	assert pages.equal_bytes(r1.payload_view(), orig1)
+	assert pages.equal_bytes(r2.payload_view(), orig2)
+
+	// Once fully undone (undo_next_lsn == 0), checkpoint at l4 succeeds and survives reopen.
+	cr := w.checkpoint(&ctx, mut pg, l4, 0)!
+	assert cr.checkpoint_lsn.raw() == l4.raw()
+	raw_len := int(w.size_bytes())
+	mut raw := []u8{len: raw_len, cap: raw_len}
+	defer {
+		unsafe { raw.free() }
+	}
+	_ = w.copy_raw_bytes_into(mut raw)!
+	mut w_re := open_memory_from_bytes(raw, w.id(), mem_wal_cfg(2048, 32768, .strict_fail))!
+	defer {
+		w_re.destroy()
+	}
+	st_re := recover(&ctx, mut w_re, mut pg)!
+	assert st_re.undo_applied == 0
+	assert st_re.clrs_written == 0
+	mut r1_re := pg.read_page(p1)!
+	defer {
+		r1_re.destroy()
+	}
+	mut r2_re := pg.read_page(p2)!
+	defer {
+		r2_re.destroy()
+	}
+	assert pages.equal_bytes(r1_re.payload_view(), orig1)
+	assert pages.equal_bytes(r2_re.payload_view(), orig2)
+
+	// Physical bulk abort_all_active() MUST preserve physical undo for ARIES recover().
+	mut pg_bulk := pages.open_memory(mem_pager_cfg(512, 8))!
+	defer {
+		pg_bulk.destroy()
+	}
+	mut w_bulk := open_memory(mem_wal_cfg(2048, 32768, .strict_fail))!
+	defer {
+		w_bulk.destroy()
+	}
+	pb1 := pg_bulk.allocate_page(.data_page)!
+	mut pgb := pages.new_page(pb1, .data_page, 512)!
+	defer {
+		pgb.destroy()
+	}
+	pgb.set_payload(orig1, 0)!
+	pg_bulk.write_page(&pgb)!
+	_ = w_bulk.append_begin(20)!
+	lb2 := w_bulk.append_page_write(20, PageWriteDesc{
+		page_id:        pb1
+		page_kind:      .data_page
+		before_existed: true
+		before_image:   orig1
+		after_image:    dirty1
+	})!
+	pgb.set_payload(dirty1, lb2.raw())!
+	pg_bulk.write_page(&pgb)!
+	assert w_bulk.abort_all_active(&ctx)! == 1
+	// Physical undo still pending -> checkpoint MUST reject until recover() runs!
+	if _ := w_bulk.checkpoint(&ctx, mut pg_bulk, w_bulk.last_lsn(), 0) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_checkpoint_unsafe
+		errors.destroy_error(err)
+	}
+	st_bulk := recover(&ctx, mut w_bulk, mut pg_bulk)!
+	assert st_bulk.undo_applied == 1
+	mut rb_after := pg_bulk.read_page(pb1)!
+	defer {
+		rb_after.destroy()
+	}
+	assert pages.equal_bytes(rb_after.payload_view(), orig1)
+
+	// Checkpoint floor MUST NEVER regress below current checkpoint_lsn (l4).
+	if _ := w.checkpoint(&ctx, mut pg, l1, 0) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_checkpoint_unsafe
+		errors.destroy_error(err)
+	}
+	assert w.checkpoint_lsn().raw() == l4.raw()
+
+	// CommitGroup preflight MUST reject LSN exhaustion atomically with 0 WAL appends.
+	mut w_lim := open_memory(WalConfig{
+		durability:       .fsync_data
+		checksum:         .crc32c
+		recovery:         .strict_fail
+		max_record_bytes: 2048
+		max_wal_bytes:    32768
+	})!
+	defer {
+		w_lim.destroy()
+	}
+	_ = w_lim.append_begin(10)!
+	_ = w_lim.append_begin(11)!
+	mut g := new_commit_group(&w_lim, CommitGroupConfig{
+		max_batch_size:      4
+		required_durability: .fsync_data
+	})!
+	defer {
+		g.destroy()
+	}
+	tk1 := g.enqueue(10)!
+	tk2 := g.enqueue(11)!
+	w_lim.next_lsn_val = max_u64 - 1
+	sz_before := w_lim.size_bytes()
+	if _ := g.flush(&ctx, mut w_lim) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+	assert w_lim.size_bytes() == sz_before
+	o1 := g.ticket_status(tk1)!
+	o2 := g.ticket_status(tk2)!
+	assert o1.status == .failed && o2.status == .failed
+}
+
+fn test_wal_rejects_forged_wlhd_2pl_conflict_missing_undo_chain_and_bitflips() ! {
+	ctx := bctx.background()
+	cfg := mem_wal_cfg(2048, 32768, .strict_fail)
+
+	// 1. Forged WLHD where checkpoint_lsn >= next_lsn must fail closed.
+	mut bad_wlhd := []u8{len: wal_file_header_bytes, cap: wal_file_header_bytes}
+	defer {
+		unsafe { bad_wlhd.free() }
+	}
+	encode_wlhd(mut bad_wlhd, 77, 10, 5, .crc32c)!
+	if mut wbad := open_memory_from_bytes(bad_wlhd, 77, cfg) {
+		wbad.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_record
+		errors.destroy_error(err)
+	}
+
+	// 2. Forged WAL with two active txs writing the same page_id (violating strict 2PL) must fail closed.
+	v := bytes_from_str('x')
+	defer {
+		unsafe { v.free() }
+	}
+	f_b1 := wal_overhead_bytes
+	f_w1 := wal_overhead_bytes + v.len
+	f_b2 := wal_overhead_bytes
+	f_w2 := wal_overhead_bytes + v.len
+	tot2pl := wal_file_header_bytes + f_b1 + f_w1 + f_b2 + f_w2
+	mut buf2pl := []u8{len: tot2pl, cap: tot2pl}
+	defer {
+		unsafe { buf2pl.free() }
+	}
+	encode_wlhd(mut buf2pl[0..wal_file_header_bytes], 88, 0, 1, .crc32c)!
+	mut off := wal_file_header_bytes
+	encode_swal_frame(mut buf2pl[off..off + f_b1], 88, 1, .tx_begin, 1, 0, 0, 0, 0, false,
+		[]u8{}, []u8{}, .crc32c)!
+	off += f_b1
+	encode_swal_frame(mut buf2pl[off..off + f_w1], 88, 2, .page_write, 1, 1, 0, 1, u8(pages.PageKind.data_page),
+		true, []u8{}, v, .crc32c)!
+	off += f_w1
+	encode_swal_frame(mut buf2pl[off..off + f_b2], 88, 3, .tx_begin, 2, 0, 0, 0, 0, false,
+		[]u8{}, []u8{}, .crc32c)!
+	off += f_b2
+	encode_swal_frame(mut buf2pl[off..off + f_w2], 88, 4, .page_write, 2, 3, 0, 1, u8(pages.PageKind.data_page),
+		true, []u8{}, v, .crc32c)!
+	if mut w2pl := open_memory_from_bytes(buf2pl, 88, cfg) {
+		w2pl.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_record
+		errors.destroy_error(err)
+	}
+
+	// 3. Forged WAL with missing prev_lsn (< checkpoint_lsn) in undo chain must fail closed during recover().
+	tot_miss := wal_file_header_bytes + f_w1
+	mut buf_miss := []u8{len: tot_miss, cap: tot_miss}
+	defer {
+		unsafe { buf_miss.free() }
+	}
+	encode_wlhd(mut buf_miss[0..wal_file_header_bytes], 99, 5, 10, .crc32c)!
+	encode_swal_frame(mut buf_miss[wal_file_header_bytes..tot_miss], 99, 6, .page_write,
+		1, 2, 0, 1, u8(pages.PageKind.data_page), true, []u8{}, v, .crc32c)!
+	mut w_miss := open_memory_from_bytes(buf_miss, 99, cfg)!
+	defer {
+		w_miss.destroy()
+	}
+	mut pg := pages.open_memory(mem_pager_cfg(512, 8))!
+	defer {
+		pg.destroy()
+	}
+	if _ := recover(&ctx, mut w_miss, mut pg) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_record
+		errors.destroy_error(err)
+	}
+
+	// 4. Single-byte bit-flip sweep across a complete committed WAL must fail closed under strict_fail.
+	mut w_ok := open_memory(cfg)!
+	defer {
+		w_ok.destroy()
+	}
+	_ = w_ok.append_begin(1)!
+	_ = w_ok.append_page_write(1, PageWriteDesc{
+		page_id:        pages.new_page_id(1)!
+		page_kind:      .data_page
+		before_existed: false
+		before_image:   []u8{}
+		after_image:    v
+	})!
+	_ = w_ok.append_commit(1)!
+	raw_sz := int(w_ok.size_bytes())
+	mut raw := []u8{len: raw_sz, cap: raw_sz}
+	defer {
+		unsafe { raw.free() }
+	}
+	_ = w_ok.copy_raw_bytes_into(mut raw)!
+	mut flipped := []u8{len: raw_sz, cap: raw_sz}
+	defer {
+		unsafe { flipped.free() }
+	}
+	for pos in 0 .. raw_sz {
+		for k in 0 .. raw_sz {
+			flipped[k] = raw[k]
+		}
+		flipped[pos] ^= u8(0x40)
+		if mut wf := open_memory_from_bytes(flipped, w_ok.id(), cfg) {
+			wf.destroy()
+			assert false
+		} else {
+			assert errors.code_of(err) == err_corrupt_record
+			errors.destroy_error(err)
+		}
+	}
+}

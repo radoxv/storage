@@ -12,6 +12,7 @@ const btree_meta_bytes = 52
 const btree_node_header_bytes = 8
 const btree_leaf_v2_header_bytes = 12
 const btree_leaf_v2_min_bytes = 16
+const btree_max_height = u32(64)
 
 struct VarintStep {
 	val      u32
@@ -250,6 +251,9 @@ fn map_pages_error(err IError) IError {
 		pages.err_invalid_page_id {
 			errors.new_literal(err_corrupt_index, .corrupt, 'invalid index page id')
 		}
+		pages.err_double_free {
+			errors.new_literal(err_corrupt_index, .corrupt, 'duplicate index page reference')
+		}
 		pages.err_closed {
 			errors.new_literal(err_closed, .closed, 'pager is closed')
 		}
@@ -283,6 +287,7 @@ fn rollback_allocated_pages(mut pager pages.Pager, mut newly_alloc []pages.PageI
 	for i in 0 .. newly_alloc.len {
 		pager.free_page(newly_alloc[i]) or { errors.destroy_error(err) }
 	}
+	newly_alloc.trim(0)
 }
 
 fn free_superseded_pages(mut pager pages.Pager, mut to_free []pages.PageId) {
@@ -351,6 +356,9 @@ fn decode_meta_payload(kind pages.PageKind, view []u8) !BTreeMeta {
 		errors.destroy_error(err)
 		return errors.new_literal(err_corrupt_index, .corrupt, 'invalid primary meta page id')
 	}
+	if alt_id == primary_id {
+		return errors.new_literal(err_corrupt_index, .corrupt, 'corrupt btree meta self-referencing alt slot')
+	}
 	if entry_count == 0 {
 		if raw_root != 0 || height != 0 {
 			return errors.new_literal(err_corrupt_index, .corrupt, 'corrupt empty btree meta state')
@@ -364,12 +372,15 @@ fn decode_meta_payload(kind pages.PageKind, view []u8) !BTreeMeta {
 			height:          0
 		}
 	}
-	if raw_root == 0 || height == 0 {
+	if raw_root == 0 || height == 0 || height > btree_max_height {
 		return errors.new_literal(err_corrupt_index, .corrupt, 'corrupt non-empty btree meta state')
 	}
 	root_id := pages.new_page_id(raw_root) or {
 		errors.destroy_error(err)
 		return errors.new_literal(err_corrupt_index, .corrupt, 'invalid btree root page id')
+	}
+	if root_id == primary_id || root_id == alt_id {
+		return errors.new_literal(err_corrupt_index, .corrupt, 'btree root collides with meta page')
 	}
 	return BTreeMeta{
 		root_id:         root_id
@@ -1150,6 +1161,18 @@ fn (t &BPlusTree) validate_op_pager(pager &pages.Pager) ! {
 	if !t.initialized {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'bplus tree is uninitialized')
 	}
+	if t.fenced {
+		return errors.new_literal(err_io_failed, .unavailable, 'bplus tree is fenced after indeterminate metadata write')
+	}
+	if pager.id() != t.pager_id {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'pager mismatch')
+	}
+}
+
+fn (t &BPlusTree) validate_destroy_pager(pager &pages.Pager) ! {
+	if !t.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'bplus tree is uninitialized')
+	}
 	if pager.id() != t.pager_id {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'pager mismatch')
 	}
@@ -1175,9 +1198,68 @@ fn (t &BPlusTree) validate_kv(pager &pages.Pager, key []u8, value []u8) ! {
 	}
 }
 
+fn read_page_payload_and_lsn_into(mut pager pages.Pager, id pages.PageId, mut dst []u8) !(pages.PageKind, int, u64) {
+	hdr := pager.read_page_into(id, mut dst) or { return map_pages_error(err) }
+	return hdr.kind, int(hdr.payload_len), hdr.page_lsn
+}
+
 fn read_meta_slot(mut pager pages.Pager, slot_id pages.PageId, mut pbuf []u8) !BTreeMeta {
-	kind, plen := read_page_payload_into(mut pager, slot_id, mut pbuf)!
-	return decode_meta_payload(kind, pbuf[..plen])
+	kind, plen, page_lsn := read_page_payload_and_lsn_into(mut pager, slot_id, mut pbuf)!
+	meta := decode_meta_payload(kind, pbuf[..plen])!
+	if page_lsn != meta.generation {
+		return errors.new_literal(err_corrupt_index, .corrupt, 'btree meta page_lsn mismatch with generation')
+	}
+	if meta.height > 0 && u64(meta.height) > pager.page_count() {
+		return errors.new_literal(err_corrupt_index, .corrupt, 'btree height exceeds allocated page count')
+	}
+	if meta.height > 0 && meta.root_id.is_valid() {
+		mut spine_seen := [64]u64{}
+		mut cur := meta.root_id
+		for lvl in 0 .. int(meta.height) {
+			if cur == meta.primary_meta_id || cur == meta.alt_meta_id {
+				return errors.new_literal(err_corrupt_index, .corrupt, 'btree spine references meta page')
+			}
+			for prev_i in 0 .. lvl {
+				if spine_seen[prev_i] == cur.raw() {
+					return errors.new_literal(err_corrupt_index, .corrupt, 'cycle detected in btree spine')
+				}
+			}
+			spine_seen[lvl] = cur.raw()
+			if !pager.is_page_allocated(cur) {
+				return errors.new_literal(err_corrupt_index, .corrupt, 'btree meta spine page is not allocated')
+			}
+			is_leaf_lvl := lvl == int(meta.height) - 1
+			if rkind, rplen := read_page_payload_into(mut pager, cur, mut pbuf) {
+				expected_kind := if is_leaf_lvl {
+					pages.PageKind.index_leaf
+				} else {
+					pages.PageKind.index_internal
+				}
+				if rkind != expected_kind {
+					return errors.new_literal(err_corrupt_index, .corrupt, 'btree meta height mismatches spine page kind')
+				}
+				if !is_leaf_lvl {
+					mut inode := decode_internal_payload(rkind, pbuf[..rplen]) or {
+						if errors.code_of(err) != err_corrupt_index {
+							return err
+						}
+						errors.destroy_error(err)
+						break
+					}
+					next_pid := inode.children[0]
+					inode.destroy()
+					cur = next_pid
+				}
+			} else {
+				if errors.code_of(err) != err_corrupt_index {
+					return err
+				}
+				errors.destroy_error(err)
+				break
+			}
+		}
+	}
+	return meta
 }
 
 fn read_latest_btree_meta(mut pager pages.Pager, meta_page_id pages.PageId, alt_hint pages.PageId, mut pbuf []u8) !BTreeMeta {
@@ -1305,35 +1387,152 @@ pub fn open_bplus_tree(mut pager pages.Pager, meta_page_id pages.PageId, cfg BPl
 	}
 }
 
-fn free_subtree_pages(mut pager pages.Pager, pid pages.PageId, height u32, mut pbuf []u8) ! {
+fn collect_subtree_pages(mut pager pages.Pager, pid pages.PageId, height u32, meta_id pages.PageId, alt_meta_id pages.PageId, max_nodes u64, mut seen map[u64]bool, mut collected []pages.PageId, mut pbuf []u8) ! {
 	if !pid.is_valid() || height == 0 {
 		return
 	}
+	if pid == meta_id || pid == alt_meta_id {
+		return errors.new_literal(err_corrupt_index, .corrupt, 'index node references meta page')
+	}
+	raw_id := pid.raw()
+	if raw_id in seen {
+		return errors.new_literal(err_corrupt_index, .corrupt, 'duplicate or cyclic btree page reference')
+	}
+	if u64(collected.len) >= max_nodes {
+		return errors.new_literal(err_corrupt_index, .corrupt, 'btree reachable pages exceed pager allocation count')
+	}
+	seen[raw_id] = true
+	if collected.len >= collected.cap {
+		new_cap := if collected.cap == 0 { 16 } else { collected.cap * 2 }
+		mut next := []pages.PageId{cap: new_cap}
+		for i in 0 .. collected.len {
+			next << collected[i]
+		}
+		if collected.cap > 0 {
+			unsafe { collected.free() }
+		}
+		collected = unsafe { next }
+	}
+	collected << pid
 	if height == 1 {
-		pager.free_page(pid) or { return map_pages_error(err) }
+		lkind, _ := read_page_payload_into(mut pager, pid, mut pbuf)!
+		if lkind != .index_leaf {
+			return errors.new_literal(err_corrupt_index, .corrupt, 'unexpected page kind for btree leaf')
+		}
 		return
 	}
 	ikind, iplen := read_page_payload_into(mut pager, pid, mut pbuf)!
 	mut inode := decode_internal_payload(ikind, pbuf[..iplen])!
 	for i in 0 .. inode.children.len {
-		free_subtree_pages(mut pager, inode.children[i], height - 1, mut pbuf) or {
+		collect_subtree_pages(mut pager, inode.children[i], height - 1, meta_id, alt_meta_id,
+			max_nodes, mut seen, mut collected, mut pbuf) or {
 			inode.destroy()
 			return err
 		}
 	}
 	inode.destroy()
-	pager.free_page(pid) or { return map_pages_error(err) }
 }
 
-// destroy_pages frees all reachable tree pages and both meta pages on pager, then destroys t.
-pub fn (mut t BPlusTree) destroy_pages(mut pager pages.Pager) ! {
-	t.validate_op_pager(&pager)!
-	if t.tree_height > 0 && t.root_id.is_valid() {
-		mut pbuf := []u8{len: pager.page_size(), cap: pager.page_size()}
-		defer {
-			unsafe { pbuf.free() }
+fn collect_subtree_pages_allow_shared(mut pager pages.Pager, pid pages.PageId, height u32, meta_id pages.PageId, alt_meta_id pages.PageId, max_nodes u64, mut seen map[u64]bool, mut collected []pages.PageId, mut pbuf []u8) ! {
+	if !pid.is_valid() || height == 0 {
+		return
+	}
+	if pid == meta_id || pid == alt_meta_id {
+		return errors.new_literal(err_corrupt_index, .corrupt, 'index node references meta page')
+	}
+	raw_id := pid.raw()
+	if raw_id in seen {
+		return
+	}
+	if u64(collected.len) >= max_nodes {
+		return errors.new_literal(err_corrupt_index, .corrupt, 'btree reachable pages exceed pager allocation count')
+	}
+	seen[raw_id] = true
+	if collected.len >= collected.cap {
+		new_cap := if collected.cap == 0 { 16 } else { collected.cap * 2 }
+		mut next := []pages.PageId{cap: new_cap}
+		for i in 0 .. collected.len {
+			next << collected[i]
 		}
-		free_subtree_pages(mut pager, t.root_id, t.tree_height, mut pbuf)!
+		if collected.cap > 0 {
+			unsafe { collected.free() }
+		}
+		collected = unsafe { next }
+	}
+	collected << pid
+	if height == 1 {
+		lkind, _ := read_page_payload_into(mut pager, pid, mut pbuf)!
+		if lkind != .index_leaf {
+			return errors.new_literal(err_corrupt_index, .corrupt, 'unexpected page kind for btree leaf')
+		}
+		return
+	}
+	ikind, iplen := read_page_payload_into(mut pager, pid, mut pbuf)!
+	mut inode := decode_internal_payload(ikind, pbuf[..iplen])!
+	for i in 0 .. inode.children.len {
+		collect_subtree_pages_allow_shared(mut pager, inode.children[i], height - 1, meta_id,
+			alt_meta_id, max_nodes, mut seen, mut collected, mut pbuf) or {
+			inode.destroy()
+			return err
+		}
+	}
+	inode.destroy()
+}
+
+// Returns true if target slot validly published new_gen (or changed away from prev_meta) OR
+// if reading target slot failed with a non-corrupt I/O error (fail-closed on unknown status).
+// Returns false ONLY when slot is confirmed corrupt (safe fallback) or still equals prev_meta.
+fn meta_slot_may_have_published(mut pager pages.Pager, slot_id pages.PageId, prev_root pages.PageId, prev_count u64, prev_gen u64, prev_height u32) bool {
+	mut pbuf := []u8{len: pager.page_size(), cap: pager.page_size()}
+	defer {
+		unsafe { pbuf.free() }
+	}
+	m := read_meta_slot(mut pager, slot_id, mut pbuf) or {
+		code := errors.code_of(err)
+		errors.destroy_error(err)
+		return code != err_corrupt_index
+	}
+	if m.root_id == prev_root && m.entry_count == prev_count && m.generation == prev_gen
+		&& m.height == prev_height {
+		return false
+	}
+	return true
+}
+
+// destroy_pages validates the full reachable tree atomically in O(N) before freeing any page,
+// then frees all reachable tree pages and both meta pages on pager and destroys t.
+pub fn (mut t BPlusTree) destroy_pages(mut pager pages.Pager) ! {
+	t.validate_destroy_pager(&pager)!
+	mut collected := []pages.PageId{cap: 16}
+	defer {
+		if collected.cap > 0 {
+			unsafe { collected.free() }
+		}
+	}
+	mut pbuf := []u8{len: pager.page_size(), cap: pager.page_size()}
+	defer {
+		unsafe { pbuf.free() }
+	}
+	mut seen := map[u64]bool{}
+	defer {
+		unsafe { seen.free() }
+	}
+	max_nodes := pager.page_count()
+	if t.tree_height > 0 && t.root_id.is_valid() {
+		collect_subtree_pages(mut pager, t.root_id, t.tree_height, t.meta_id, t.alt_meta_id,
+			max_nodes, mut seen, mut collected, mut pbuf)!
+	}
+	// If t was fenced after an indeterminate metadata publication, also reclaim any newer
+	// generation reachable from the persisted meta slots (propagating read errors before freeing).
+	if t.fenced {
+		latest := read_latest_btree_meta(mut pager, t.meta_id, t.alt_meta_id, mut pbuf)!
+		if latest.height > 0 && latest.root_id.is_valid() && latest.root_id != t.root_id {
+			collect_subtree_pages_allow_shared(mut pager, latest.root_id, latest.height,
+				t.meta_id, t.alt_meta_id, max_nodes, mut seen, mut collected, mut pbuf)!
+		}
+	}
+	for i := collected.len - 1; i >= 0; i-- {
+		pager.free_page(collected[i]) or { return map_pages_error(err) }
 	}
 	if t.meta_id.is_valid() && pager.is_page_allocated(t.meta_id) {
 		pager.free_page(t.meta_id) or { return map_pages_error(err) }
@@ -1348,6 +1547,9 @@ pub fn (mut t BPlusTree) destroy_pages(mut pager pages.Pager) ! {
 fn (mut t BPlusTree) upsert_internal(mut pager pages.Pager, key []u8, value []u8, insert_only bool) ! {
 	t.validate_op_pager(&pager)!
 	t.validate_kv(&pager, key, value)!
+	if t.generation == max_u64 {
+		return errors.new_literal(err_budget_exceeded, .limit_exceeded, 'btree generation overflow')
+	}
 	payload_cap := pager.page_size() - pages.page_header_bytes
 	next_gen := t.generation + 1
 
@@ -1405,10 +1607,25 @@ fn (mut t BPlusTree) upsert_internal(mut pager pages.Pager, key []u8, value []u8
 			generation:      next_gen
 			height:          1
 		}
-		write_meta_page(mut pager, target_meta, new_meta)!
+		prev_slot_gen := if target_meta == t.alt_meta_id && t.generation == 1 {
+			u64(0)
+		} else {
+			t.generation
+		}
+		syncs_before := pager.stats().syncs
+		write_meta_page(mut pager, target_meta, new_meta) or {
+			if pager.stats().syncs > syncs_before
+				|| meta_slot_may_have_published(mut pager, target_meta, t.root_id, t.entry_count,
+					prev_slot_gen, 0) {
+				indeterminate_sync = true
+				t.fenced = true
+			}
+			return err
+		}
 		if pager.durability() in [.fsync_data, .fsync_full] {
 			pager.sync() or {
 				indeterminate_sync = true
+				t.fenced = true
 				return map_pages_error(err)
 			}
 		}
@@ -1417,6 +1634,13 @@ fn (mut t BPlusTree) upsert_internal(mut pager pages.Pager, key []u8, value []u8
 		t.entry_count = 1
 		t.generation = next_gen
 		t.tree_height = 1
+		other_meta := if target_meta == t.meta_id { t.alt_meta_id } else { t.meta_id }
+		if other_meta.is_valid() && other_meta != target_meta {
+			write_meta_page(mut pager, other_meta, new_meta) or {
+				t.fenced = true
+				return err
+			}
+		}
 		return
 	}
 
@@ -1432,6 +1656,14 @@ fn (mut t BPlusTree) upsert_internal(mut pager pages.Pager, key []u8, value []u8
 	}
 	mut cur_pid := t.root_id
 	for _ in 0 .. int(t.tree_height) - 1 {
+		if cur_pid == t.meta_id || cur_pid == t.alt_meta_id {
+			return errors.new_literal(err_corrupt_index, .corrupt, 'index node references meta page')
+		}
+		for s in path.steps {
+			if s.page_id == cur_pid {
+				return errors.new_literal(err_corrupt_index, .corrupt, 'cycle detected in btree pages')
+			}
+		}
 		ikind, iplen := read_page_payload_into(mut pager, cur_pid, mut pbuf)!
 		inode := decode_internal_payload(ikind, pbuf[..iplen])!
 		cidx := find_child_index(inode.keys, key)
@@ -1442,6 +1674,14 @@ fn (mut t BPlusTree) upsert_internal(mut pager pages.Pager, key []u8, value []u8
 			node:      inode
 		}
 		cur_pid = next_pid
+	}
+	if cur_pid == t.meta_id || cur_pid == t.alt_meta_id {
+		return errors.new_literal(err_corrupt_index, .corrupt, 'index leaf references meta page')
+	}
+	for s in path.steps {
+		if s.page_id == cur_pid {
+			return errors.new_literal(err_corrupt_index, .corrupt, 'cycle detected in btree pages')
+		}
 	}
 
 	lkind, lplen := read_page_payload_into(mut pager, cur_pid, mut pbuf)!
@@ -1505,10 +1745,7 @@ fn (mut t BPlusTree) upsert_internal(mut pager pages.Pager, key []u8, value []u8
 		defer {
 			unsafe { lpayload.free() }
 		}
-		up_left = cow_write_page(mut pager, .index_leaf, lpayload, next_gen, mut newly_alloc) or {
-			rollback_allocated_pages(mut pager, mut newly_alloc)
-			return err
-		}
+		up_left = cow_write_page(mut pager, .index_leaf, lpayload, next_gen, mut newly_alloc)!
 	} else {
 		// Scan all split points ordered by proximity to midpoint (handles non-monotonic prefix restart shifts).
 		mut split_idx := find_valid_leaf_split_idx(updated, t.cfg, payload_cap, false)
@@ -1536,14 +1773,8 @@ fn (mut t BPlusTree) upsert_internal(mut pager pages.Pager, key []u8, value []u8
 		defer {
 			unsafe { right_payload.free() }
 		}
-		up_left = cow_write_page(mut pager, .index_leaf, left_payload, next_gen, mut newly_alloc) or {
-			rollback_allocated_pages(mut pager, mut newly_alloc)
-			return err
-		}
-		up_right = cow_write_page(mut pager, .index_leaf, right_payload, next_gen, mut newly_alloc) or {
-			rollback_allocated_pages(mut pager, mut newly_alloc)
-			return err
-		}
+		up_left = cow_write_page(mut pager, .index_leaf, left_payload, next_gen, mut newly_alloc)!
+		up_right = cow_write_page(mut pager, .index_leaf, right_payload, next_gen, mut newly_alloc)!
 		up_sep = clone_bytes(updated[split_idx].key)
 		has_split = true
 	}
@@ -1566,10 +1797,7 @@ fn (mut t BPlusTree) upsert_internal(mut pager pages.Pager, key []u8, value []u8
 			defer {
 				unsafe { ipayload.free() }
 			}
-			up_left = cow_write_page(mut pager, .index_internal, ipayload, next_gen, mut newly_alloc) or {
-				rollback_allocated_pages(mut pager, mut newly_alloc)
-				return err
-			}
+			up_left = cow_write_page(mut pager, .index_internal, ipayload, next_gen, mut newly_alloc)!
 		} else {
 			mut new_children := []pages.PageId{cap: old_node.children.len + 1}
 			defer {
@@ -1612,10 +1840,8 @@ fn (mut t BPlusTree) upsert_internal(mut pager pages.Pager, key []u8, value []u8
 				defer {
 					unsafe { ipayload.free() }
 				}
-				up_left = cow_write_page(mut pager, .index_internal, ipayload, next_gen, mut newly_alloc) or {
-					rollback_allocated_pages(mut pager, mut newly_alloc)
-					return err
-				}
+				up_left = cow_write_page(mut pager, .index_internal, ipayload, next_gen, mut
+					newly_alloc)!
 				has_split = false
 				if up_sep.cap > 0 {
 					unsafe { up_sep.free() }
@@ -1668,6 +1894,9 @@ fn (mut t BPlusTree) upsert_internal(mut pager pages.Pager, key []u8, value []u8
 	mut final_root := up_left
 	mut final_height := t.tree_height
 	if has_split {
+		if t.tree_height >= btree_max_height {
+			return errors.new_literal(err_budget_exceeded, .limit_exceeded, 'btree max height exceeded')
+		}
 		mut root_children := [up_left, up_right]
 		mut root_keys := [SepKey{
 			data: up_sep
@@ -1702,10 +1931,20 @@ fn (mut t BPlusTree) upsert_internal(mut pager pages.Pager, key []u8, value []u8
 		generation:      next_gen
 		height:          final_height
 	}
-	write_meta_page(mut pager, target_meta, new_meta)!
+	syncs_before := pager.stats().syncs
+	write_meta_page(mut pager, target_meta, new_meta) or {
+		if pager.stats().syncs > syncs_before
+			|| meta_slot_may_have_published(mut pager, target_meta, t.root_id, t.entry_count,
+				t.generation, t.tree_height) {
+			indeterminate_sync = true
+			t.fenced = true
+		}
+		return err
+	}
 	if pager.durability() in [.fsync_data, .fsync_full] {
 		pager.sync() or {
 			indeterminate_sync = true
+			t.fenced = true
 			return map_pages_error(err)
 		}
 	}
@@ -1716,6 +1955,13 @@ fn (mut t BPlusTree) upsert_internal(mut pager pages.Pager, key []u8, value []u8
 	t.entry_count = new_entry_count
 	t.generation = next_gen
 	t.tree_height = final_height
+	other_meta := if target_meta == t.meta_id { t.alt_meta_id } else { t.meta_id }
+	if other_meta.is_valid() && other_meta != target_meta {
+		write_meta_page(mut pager, other_meta, new_meta) or {
+			t.fenced = true
+			return err
+		}
+	}
 }
 
 // insert adds a new unique key/value entry atomically (CoW), failing with err_duplicate_key if present.
@@ -1752,6 +1998,14 @@ pub fn (mut t BPlusTree) remove(mut pager pages.Pager, key []u8) !RemoveResult {
 	}
 	mut cur_pid := t.root_id
 	for _ in 0 .. int(t.tree_height) - 1 {
+		if cur_pid == t.meta_id || cur_pid == t.alt_meta_id {
+			return errors.new_literal(err_corrupt_index, .corrupt, 'index node references meta page')
+		}
+		for s in path.steps {
+			if s.page_id == cur_pid {
+				return errors.new_literal(err_corrupt_index, .corrupt, 'cycle detected in btree pages')
+			}
+		}
 		ikind, iplen := read_page_payload_into(mut pager, cur_pid, mut pbuf)!
 		inode := decode_internal_payload(ikind, pbuf[..iplen])!
 		cidx := find_child_index(inode.keys, key)
@@ -1762,6 +2016,14 @@ pub fn (mut t BPlusTree) remove(mut pager pages.Pager, key []u8) !RemoveResult {
 			node:      inode
 		}
 		cur_pid = next_pid
+	}
+	if cur_pid == t.meta_id || cur_pid == t.alt_meta_id {
+		return errors.new_literal(err_corrupt_index, .corrupt, 'index leaf references meta page')
+	}
+	for s in path.steps {
+		if s.page_id == cur_pid {
+			return errors.new_literal(err_corrupt_index, .corrupt, 'cycle detected in btree pages')
+		}
 	}
 
 	lkind, lplen := read_page_payload_into(mut pager, cur_pid, mut pbuf)!
@@ -1777,6 +2039,9 @@ pub fn (mut t BPlusTree) remove(mut pager pages.Pager, key []u8) !RemoveResult {
 		}
 	}
 
+	if t.generation == max_u64 {
+		return errors.new_literal(err_budget_exceeded, .limit_exceeded, 'btree generation overflow')
+	}
 	next_gen := t.generation + 1
 	new_entry_count := t.entry_count - 1
 
@@ -1816,10 +2081,20 @@ pub fn (mut t BPlusTree) remove(mut pager pages.Pager, key []u8) !RemoveResult {
 			generation:      next_gen
 			height:          0
 		}
-		write_meta_page(mut pager, target_meta, new_meta)!
+		syncs_before := pager.stats().syncs
+		write_meta_page(mut pager, target_meta, new_meta) or {
+			if pager.stats().syncs > syncs_before
+				|| meta_slot_may_have_published(mut pager, target_meta, t.root_id, t.entry_count,
+					t.generation, t.tree_height) {
+				indeterminate_sync = true
+				t.fenced = true
+			}
+			return err
+		}
 		if pager.durability() in [.fsync_data, .fsync_full] {
 			pager.sync() or {
 				indeterminate_sync = true
+				t.fenced = true
 				return map_pages_error(err)
 			}
 		}
@@ -1829,6 +2104,13 @@ pub fn (mut t BPlusTree) remove(mut pager pages.Pager, key []u8) !RemoveResult {
 		t.entry_count = 0
 		t.generation = next_gen
 		t.tree_height = 0
+		other_meta := if target_meta == t.meta_id { t.alt_meta_id } else { t.meta_id }
+		if other_meta.is_valid() && other_meta != target_meta {
+			write_meta_page(mut pager, other_meta, new_meta) or {
+				t.fenced = true
+				return err
+			}
+		}
 		return RemoveResult{
 			removed: true
 		}
@@ -1952,10 +2234,20 @@ pub fn (mut t BPlusTree) remove(mut pager pages.Pager, key []u8) !RemoveResult {
 		generation:      next_gen
 		height:          final_height
 	}
-	write_meta_page(mut pager, target_meta, new_meta)!
+	syncs_before := pager.stats().syncs
+	write_meta_page(mut pager, target_meta, new_meta) or {
+		if pager.stats().syncs > syncs_before
+			|| meta_slot_may_have_published(mut pager, target_meta, t.root_id, t.entry_count,
+				t.generation, t.tree_height) {
+			indeterminate_sync = true
+			t.fenced = true
+		}
+		return err
+	}
 	if pager.durability() in [.fsync_data, .fsync_full] {
 		pager.sync() or {
 			indeterminate_sync = true
+			t.fenced = true
 			return map_pages_error(err)
 		}
 	}
@@ -1965,6 +2257,13 @@ pub fn (mut t BPlusTree) remove(mut pager pages.Pager, key []u8) !RemoveResult {
 	t.entry_count = new_entry_count
 	t.generation = next_gen
 	t.tree_height = final_height
+	other_meta := if target_meta == t.meta_id { t.alt_meta_id } else { t.meta_id }
+	if other_meta.is_valid() && other_meta != target_meta {
+		write_meta_page(mut pager, other_meta, new_meta) or {
+			t.fenced = true
+			return err
+		}
+	}
 	return RemoveResult{
 		removed: true
 	}
@@ -1986,14 +2285,34 @@ pub fn (mut t BPlusTree) get(mut pager pages.Pager, key []u8) !LookupResult {
 	defer {
 		unsafe { pbuf.free() }
 	}
+	mut visited := [64]u64{}
+	mut depth := 0
 	mut cur_pid := t.root_id
 	for _ in 0 .. int(t.tree_height) - 1 {
+		if cur_pid == t.meta_id || cur_pid == t.alt_meta_id {
+			return errors.new_literal(err_corrupt_index, .corrupt, 'index node references meta page')
+		}
+		for i in 0 .. depth {
+			if visited[i] == cur_pid.raw() {
+				return errors.new_literal(err_corrupt_index, .corrupt, 'cycle detected in btree pages')
+			}
+		}
+		visited[depth] = cur_pid.raw()
+		depth++
 		ikind, iplen := read_page_payload_into(mut pager, cur_pid, mut pbuf)!
 		mut inode := decode_internal_payload(ikind, pbuf[..iplen])!
 		cidx := find_child_index(inode.keys, key)
 		next_pid := inode.children[cidx]
 		inode.destroy()
 		cur_pid = next_pid
+	}
+	if cur_pid == t.meta_id || cur_pid == t.alt_meta_id {
+		return errors.new_literal(err_corrupt_index, .corrupt, 'index leaf references meta page')
+	}
+	for i in 0 .. depth {
+		if visited[i] == cur_pid.raw() {
+			return errors.new_literal(err_corrupt_index, .corrupt, 'cycle detected in btree pages')
+		}
 	}
 	lkind, lplen := read_page_payload_into(mut pager, cur_pid, mut pbuf)!
 	if lkind != .index_leaf {
@@ -2057,6 +2376,22 @@ pub fn (mut t BPlusTree) range(mut pager pages.Pager, start RangeBound, end Rang
 	mut frames := []CursorFrame{cap: int(meta.height)}
 	mut cur_pid := meta.root_id
 	for _ in 0 .. int(meta.height) - 1 {
+		mut has_cycle := cur_pid == t.meta_id || cur_pid == t.alt_meta_id
+		for f in frames {
+			if f.page_id == cur_pid {
+				has_cycle = true
+				break
+			}
+		}
+		if has_cycle {
+			if cloned_end.key.cap > 0 {
+				unsafe { cloned_end.key.free() }
+			}
+			if frames.cap > 0 {
+				unsafe { frames.free() }
+			}
+			return errors.new_literal(err_corrupt_index, .corrupt, 'cycle detected in btree pages')
+		}
 		ikind, iplen := read_page_payload_into(mut pager, cur_pid, mut pbuf) or {
 			if cloned_end.key.cap > 0 {
 				unsafe { cloned_end.key.free() }
@@ -2089,6 +2424,22 @@ pub fn (mut t BPlusTree) range(mut pager pages.Pager, start RangeBound, end Rang
 			key_count: kcount
 		}
 		cur_pid = next_pid
+	}
+	mut leaf_cycle := cur_pid == t.meta_id || cur_pid == t.alt_meta_id
+	for f in frames {
+		if f.page_id == cur_pid {
+			leaf_cycle = true
+			break
+		}
+	}
+	if leaf_cycle {
+		if cloned_end.key.cap > 0 {
+			unsafe { cloned_end.key.free() }
+		}
+		if frames.cap > 0 {
+			unsafe { frames.free() }
+		}
+		return errors.new_literal(err_corrupt_index, .corrupt, 'cycle detected in btree pages')
 	}
 
 	lkind, lplen := read_page_payload_into(mut pager, cur_pid, mut pbuf) or {
@@ -2152,6 +2503,14 @@ fn (mut c RangeCursor) advance_to_next_leaf(mut pager pages.Pager, mut pbuf []u8
 
 			// Descend leftmost path until leaf
 			for c.frames.len < int(c.tree_height) - 1 {
+				if next_pid == c.meta_id || next_pid == c.alt_meta_id {
+					return errors.new_literal(err_corrupt_index, .corrupt, 'index node references meta page')
+				}
+				for f in c.frames {
+					if f.page_id == next_pid {
+						return errors.new_literal(err_corrupt_index, .corrupt, 'cycle detected in btree pages')
+					}
+				}
 				mkind, mplen := read_page_payload_into(mut pager, next_pid, mut pbuf)!
 				mut mnode := decode_internal_payload(mkind, pbuf[..mplen])!
 				c.frames << CursorFrame{
@@ -2161,6 +2520,14 @@ fn (mut c RangeCursor) advance_to_next_leaf(mut pager pages.Pager, mut pbuf []u8
 				}
 				next_pid = mnode.children[0]
 				mnode.destroy()
+			}
+			if next_pid == c.meta_id || next_pid == c.alt_meta_id {
+				return errors.new_literal(err_corrupt_index, .corrupt, 'index leaf references meta page')
+			}
+			for f in c.frames {
+				if f.page_id == next_pid {
+					return errors.new_literal(err_corrupt_index, .corrupt, 'cycle detected in btree pages')
+				}
 			}
 
 			lkind, lplen := read_page_payload_into(mut pager, next_pid, mut pbuf)!

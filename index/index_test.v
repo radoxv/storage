@@ -2823,3 +2823,756 @@ fn test_lsm_leveled_compaction_tombstones_overlap_and_crash_recovery() ! {
 	gp.destroy()
 	lsm3.close()!
 }
+
+fn test_btree_rejects_forged_meta_height_self_ref_and_internal_cycles() ! {
+	cfg := BPlusTreeConfig{
+		max_key_bytes:   64
+		max_value_bytes: 128
+		max_entries:     128
+	}
+	mut pg := pages.open_memory(pages.PagerConfig{
+		page_size:    512
+		max_pages:    16
+		durability:   .memory_only
+		checksum:     .crc32c
+		zero_on_free: true
+	})!
+	defer {
+		pg.destroy()
+	}
+	p1 := pg.allocate_page(.meta_page)!
+	p2 := pg.allocate_page(.meta_page)!
+	p3 := pg.allocate_page(.index_internal)!
+
+	// 1. Forged meta with absurd height (100000) must fail closed on open_bplus_tree.
+	bad_h := BTreeMeta{
+		root_id:         p3
+		alt_meta_id:     p2
+		primary_meta_id: p1
+		entry_count:     1
+		generation:      2
+		height:          100000
+	}
+	write_meta_page(mut pg, p1, bad_h)!
+	write_meta_page(mut pg, p2, bad_h)!
+	if mut bt := open_bplus_tree(mut pg, p1, cfg) {
+		bt.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_index
+		errors.destroy_error(err)
+	}
+
+	// 2. Forged meta with root_id == primary_meta_id must fail closed on open_bplus_tree.
+	bad_root := BTreeMeta{
+		root_id:         p1
+		alt_meta_id:     p2
+		primary_meta_id: p1
+		entry_count:     1
+		generation:      3
+		height:          1
+	}
+	write_meta_page(mut pg, p1, bad_root)!
+	write_meta_page(mut pg, p2, bad_root)!
+	if mut bt := open_bplus_tree(mut pg, p1, cfg) {
+		bt.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_index
+		errors.destroy_error(err)
+	}
+
+	// 3. Forged meta with alt_meta_id == primary_meta_id must fail closed.
+	bad_alt := BTreeMeta{
+		root_id:         pages.PageId{}
+		alt_meta_id:     p1
+		primary_meta_id: p1
+		entry_count:     0
+		generation:      4
+		height:          0
+	}
+	write_meta_page(mut pg, p1, bad_alt)!
+	write_meta_page(mut pg, p2, bad_alt)!
+	if mut bt := open_bplus_tree(mut pg, p1, cfg) {
+		bt.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_index
+		errors.destroy_error(err)
+	}
+
+	// 4. Forged internal node pointing to itself on right branch ([p4, p3]) with height = 2:
+	// open_bplus_tree opens via valid left spine, while get(right), range, and destroy_pages
+	// must all fail closed with err_corrupt_index without freeing any page!
+	p4 := pg.allocate_page(.index_leaf)!
+	k_low := [u8(`a`)]
+	k_hi := [u8(`z`)]
+	defer {
+		unsafe {
+			k_low.free()
+			k_hi.free()
+		}
+	}
+	mut l_seed := [LeafEntry{
+		key: clone_bytes(k_low)
+		val: clone_bytes(k_low)
+	}]
+	defer {
+		l_seed[0].destroy()
+		unsafe { l_seed.free() }
+	}
+	l_seed_pay := encode_leaf_payload(l_seed)!
+	defer {
+		unsafe { l_seed_pay.free() }
+	}
+	mut lpg_seed := pages.new_page(p4, .index_leaf, 512)!
+	defer {
+		lpg_seed.destroy()
+	}
+	lpg_seed.set_payload(l_seed_pay, 5)!
+	pg.write_page(&lpg_seed)!
+
+	mut cyc_children := [p4, p3]
+	mut sep := [u8(`m`)]
+	mut cyc_keys := [SepKey{
+		data: sep
+	}]
+	defer {
+		unsafe {
+			cyc_children.free()
+			cyc_keys.free()
+			sep.free()
+		}
+	}
+	ipay := encode_internal_payload(cyc_children, cyc_keys)!
+	defer {
+		unsafe { ipay.free() }
+	}
+	mut ipg := pages.new_page(p3, .index_internal, 512)!
+	defer {
+		ipg.destroy()
+	}
+	ipg.set_payload(ipay, 5)!
+	pg.write_page(&ipg)!
+
+	cyc_meta := BTreeMeta{
+		root_id:         p3
+		alt_meta_id:     p2
+		primary_meta_id: p1
+		entry_count:     2
+		generation:      5
+		height:          2
+	}
+	write_meta_page(mut pg, p1, cyc_meta)!
+	write_meta_page(mut pg, p2, cyc_meta)!
+	mut bt_cyc := open_bplus_tree(mut pg, p1, cfg)!
+	defer {
+		bt_cyc.destroy()
+	}
+	if mut res := bt_cyc.get(mut pg, k_hi) {
+		res.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_index
+		errors.destroy_error(err)
+	}
+	if mut cur := bt_cyc.range(mut pg, inclusive_bound(k_hi), unbounded_bound()) {
+		cur.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_index
+		errors.destroy_error(err)
+	}
+	pages_before_cyc := pg.page_count()
+	if _ := bt_cyc.destroy_pages(mut pg) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_index
+		errors.destroy_error(err)
+	}
+	// destroy_pages must fail atomically without freeing any pages on rejection.
+	assert pg.page_count() == pages_before_cyc
+
+	// 5. Duplicate sibling child pointer [p4, p4] in height-2 internal node:
+	// destroy_pages must reject atomically with err_corrupt_index and 0 pages freed!
+	mut dup_children := [p4, p4]
+	defer {
+		unsafe { dup_children.free() }
+	}
+	dup_ipay := encode_internal_payload(dup_children, cyc_keys)!
+	defer {
+		unsafe { dup_ipay.free() }
+	}
+	ipg.set_payload(dup_ipay, 6)!
+	pg.write_page(&ipg)!
+	mut l_entries := [LeafEntry{
+		key: clone_bytes(k_low)
+		val: clone_bytes(k_low)
+	}]
+	defer {
+		l_entries[0].destroy()
+		unsafe { l_entries.free() }
+	}
+	lpay := encode_leaf_payload(l_entries)!
+	defer {
+		unsafe { lpay.free() }
+	}
+	mut lpg := pages.new_page(p4, .index_leaf, 512)!
+	defer {
+		lpg.destroy()
+	}
+	lpg.set_payload(lpay, 6)!
+	pg.write_page(&lpg)!
+	dup_meta := BTreeMeta{
+		root_id:         p3
+		alt_meta_id:     p2
+		primary_meta_id: p1
+		entry_count:     2
+		generation:      6
+		height:          2
+	}
+	write_meta_page(mut pg, p1, dup_meta)!
+	write_meta_page(mut pg, p2, dup_meta)!
+	mut bt_dup := open_bplus_tree(mut pg, p1, cfg)!
+	defer {
+		bt_dup.destroy()
+	}
+	pages_before_dup := pg.page_count()
+	if _ := bt_dup.destroy_pages(mut pg) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_index
+		errors.destroy_error(err)
+	}
+	assert pg.page_count() == pages_before_dup
+	assert pg.is_page_allocated(p4)
+	assert pg.is_page_allocated(p3)
+
+	// 6. Implicit pager sync failure during write_meta_page under .fsync_data must NOT roll back
+	// the newly allocated root leaf page that the already-written meta page points to!
+	mut pg_sync := pages.open_memory(pages.PagerConfig{
+		page_size:    512
+		max_pages:    16
+		durability:   .fsync_data
+		checksum:     .crc32c
+		zero_on_free: true
+	})!
+	defer {
+		pg_sync.destroy()
+	}
+	mut bt_sync := create_bplus_tree(mut pg_sync, cfg)!
+	defer {
+		bt_sync.destroy()
+	}
+	// Syncs during first put():
+	// 1) allocate_page -> sync, 2) write leaf -> sync, 3) explicit pre-meta pager.sync(),
+	// 4) write_meta_page -> implicit sync (FAULT HERE after meta bytes written!).
+	pg_sync.set_fault(pages.FaultSpec{
+		kind:      .io_sync_error
+		lifetime:  .one_shot
+		after_ops: 4
+	})!
+	if _ := bt_sync.put(mut pg_sync, k_low, k_low) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_io_failed
+		errors.destroy_error(err)
+	}
+	pg_sync.clear_fault()
+	// Original handle MUST be fenced against stale mutations/reads after indeterminate sync!
+	if mut g_fenced := bt_sync.get(mut pg_sync, k_low) {
+		g_fenced.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_io_failed
+		errors.destroy_error(err)
+	}
+	if _ := bt_sync.put(mut pg_sync, k_low, k_low) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_io_failed
+		errors.destroy_error(err)
+	}
+	// Reopening must find the intact meta + leaf (not freed by rollback!).
+	mut bt_re := open_bplus_tree(mut pg_sync, bt_sync.meta_page_id(), cfg)!
+	defer {
+		bt_re.destroy()
+	}
+	mut gr := bt_re.get(mut pg_sync, k_low)!
+	assert gr.is_found() && pages.equal_bytes(gr.value_view(), k_low)
+	gr.destroy()
+
+	// 7. Write fault on mirroring the inactive meta slot must return error and fence handle
+	// so callers (like Store.checkpoint) never publish an un-mirrored tree.
+	mut pg_mir := pages.open_memory(pages.PagerConfig{
+		page_size:    512
+		max_pages:    16
+		durability:   .memory_only
+		checksum:     .crc32c
+		zero_on_free: true
+	})!
+	defer {
+		pg_mir.destroy()
+	}
+	mut bt_mir := create_bplus_tree(mut pg_mir, cfg)!
+	defer {
+		bt_mir.destroy()
+	}
+	// Writes during first put(): 1) allocate_page, 2) write leaf, 3) write target_meta, 4) mirror other_meta (FAULT!).
+	pg_mir.set_fault(pages.FaultSpec{
+		kind:      .io_write_error
+		lifetime:  .one_shot
+		after_ops: 4
+	})!
+	if _ := bt_mir.put(mut pg_mir, k_low, k_low) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_io_failed
+		errors.destroy_error(err)
+	}
+	pg_mir.clear_fault()
+	if _ := bt_mir.put(mut pg_mir, k_low, k_low) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_io_failed
+		errors.destroy_error(err)
+	}
+
+	// 8. Late torn_write (torn_bytes: 84 = 32B header + 52B meta payload onto already-zero-padded slot)
+	// leaves a valid checksummed new meta page on disk; error handler MUST detect publication,
+	// fence the handle, and preserve the referenced leaf so reopen recovers intact!
+	mut pg_torn := pages.open_memory(pages.PagerConfig{
+		page_size:    512
+		max_pages:    16
+		durability:   .memory_only
+		checksum:     .crc32c
+		zero_on_free: true
+	})!
+	defer {
+		pg_torn.destroy()
+	}
+	mut bt_torn := create_bplus_tree(mut pg_torn, cfg)!
+	defer {
+		bt_torn.destroy()
+	}
+	// Writes during first put(): 1) allocate leaf, 2) write leaf, 3) write target_meta (TORN 84B!).
+	pg_torn.set_fault(pages.FaultSpec{
+		kind:       .torn_write
+		lifetime:   .one_shot
+		after_ops:  3
+		torn_bytes: 84
+	})!
+	if _ := bt_torn.put(mut pg_torn, k_low, k_low) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_io_failed
+		errors.destroy_error(err)
+	}
+	pg_torn.clear_fault()
+	// Handle must be fenced, and fresh reopen must recover k_low intact (leaf NOT freed!).
+	if _ := bt_torn.put(mut pg_torn, k_low, k_low) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_io_failed
+		errors.destroy_error(err)
+	}
+	mut bt_torn_re := open_bplus_tree(mut pg_torn, bt_torn.meta_page_id(), cfg)!
+	defer {
+		bt_torn_re.destroy()
+	}
+	mut gt := bt_torn_re.get(mut pg_torn, k_low)!
+	assert gt.is_found() && pages.equal_bytes(gt.value_view(), k_low)
+	gt.destroy()
+
+	// 9. Under .none_checksum, torn_write of 72 bytes (updates page_lsn + root_id but leaves
+	// payload generation at 2) MUST be rejected by page_lsn != generation consistency check
+	// so reopen falls back to intact gen-2 alt slot instead of dereferencing rolled-back root!
+	mut pg_nc := pages.open_memory(pages.PagerConfig{
+		page_size:    512
+		max_pages:    16
+		durability:   .memory_only
+		checksum:     .none_checksum
+		zero_on_free: true
+	})!
+	defer {
+		pg_nc.destroy()
+	}
+	mut bt_nc := create_bplus_tree(mut pg_nc, cfg)!
+	defer {
+		bt_nc.destroy()
+	}
+	v_init := [u8(`v`), `1`]
+	v_upd := [u8(`v`), `2`]
+	defer {
+		unsafe {
+			v_init.free()
+			v_upd.free()
+		}
+	}
+	bt_nc.put(mut pg_nc, k_low, v_init)!
+	// Writes during second put (gen 3 -> primary slot): 1) alloc leaf, 2) write leaf, 3) write primary meta (TORN 72B!).
+	pg_nc.set_fault(pages.FaultSpec{
+		kind:       .torn_write
+		lifetime:   .one_shot
+		after_ops:  3
+		torn_bytes: 72
+	})!
+	if _ := bt_nc.put(mut pg_nc, k_low, v_upd) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_io_failed
+		errors.destroy_error(err)
+	}
+	pg_nc.clear_fault()
+	mut bt_nc_re := open_bplus_tree(mut pg_nc, bt_nc.meta_page_id(), cfg)!
+	defer {
+		bt_nc_re.destroy()
+	}
+	mut gnc := bt_nc_re.get(mut pg_nc, k_low)!
+	assert gnc.is_found() && pages.equal_bytes(gnc.value_view(), v_init)
+	gnc.destroy()
+
+	// 10. Under .none_checksum, torn_write of 80 bytes during a height-1 -> height-2 root split
+	// persists the new internal root_id + page_lsn + payload generation while leaving height == 1.
+	// read_meta_slot MUST detect root kind (.index_internal) != expected (.index_leaf) so reopen
+	// falls back cleanly to the intact height-1 generation!
+	mut pg_sp := pages.open_memory(pages.PagerConfig{
+		page_size:    512
+		max_pages:    32
+		durability:   .memory_only
+		checksum:     .none_checksum
+		zero_on_free: true
+	})!
+	defer {
+		pg_sp.destroy()
+	}
+	sp_cfg := BPlusTreeConfig{
+		max_key_bytes:   128
+		max_value_bytes: 256
+		max_entries:     64
+	}
+	mut bt_sp := create_bplus_tree(mut pg_sp, sp_cfg)!
+	defer {
+		bt_sp.destroy()
+	}
+	big_v := []u8{len: 200, cap: 200, init: u8(`x`)}
+	k_sp1 := [u8(`a`), `1`]
+	k_sp2 := [u8(`b`), `2`]
+	k_sp3 := [u8(`c`), `3`]
+	defer {
+		unsafe {
+			big_v.free()
+			k_sp1.free()
+			k_sp2.free()
+			k_sp3.free()
+		}
+	}
+	bt_sp.put(mut pg_sp, k_sp1, big_v)!
+	bt_sp.put(mut pg_sp, k_sp2, big_v)!
+	assert bt_sp.height() == 1
+	// 3rd put splits leaf -> height 2: alloc+write left leaf(2), alloc+write right leaf(2),
+	// alloc+write new internal root(2) = 6 writes; 7th write is write_meta_page (TORN 80B!).
+	pg_sp.set_fault(pages.FaultSpec{
+		kind:       .torn_write
+		lifetime:   .one_shot
+		after_ops:  7
+		torn_bytes: 80
+	})!
+	if _ := bt_sp.put(mut pg_sp, k_sp3, big_v) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_io_failed
+		errors.destroy_error(err)
+	}
+	pg_sp.clear_fault()
+	mut bt_sp_re := open_bplus_tree(mut pg_sp, bt_sp.meta_page_id(), sp_cfg)!
+	defer {
+		bt_sp_re.destroy()
+	}
+	assert bt_sp_re.height() == 1
+	mut gsp1 := bt_sp_re.get(mut pg_sp, k_sp1)!
+	assert gsp1.is_found() && pages.equal_bytes(gsp1.value_view(), big_v)
+	gsp1.destroy()
+	mut gsp2 := bt_sp_re.get(mut pg_sp, k_sp2)!
+	assert gsp2.is_found() && pages.equal_bytes(gsp2.value_view(), big_v)
+	gsp2.destroy()
+
+	// 11. Under .none_checksum, torn_write of 80 bytes during a height-2 -> height-3 root split
+	// (240B keys in 512B pages) persists the new height-3 internal root while leaving height == 2.
+	// Leftmost spine validation in read_meta_slot MUST detect internal node at depth 1 (leaf level)
+	// so reopen falls back cleanly to the intact height-2 generation!
+	mut pg_sp3 := pages.open_memory(pages.PagerConfig{
+		page_size:    512
+		max_pages:    32
+		durability:   .memory_only
+		checksum:     .none_checksum
+		zero_on_free: true
+	})!
+	defer {
+		pg_sp3.destroy()
+	}
+	sp3_cfg := BPlusTreeConfig{
+		max_key_bytes:   300
+		max_value_bytes: 32
+		max_entries:     64
+	}
+	mut bt_sp3 := create_bplus_tree(mut pg_sp3, sp3_cfg)!
+	defer {
+		bt_sp3.destroy()
+	}
+	mut lk1 := []u8{len: 240, cap: 240, init: u8(`a`)}
+	mut lk2 := []u8{len: 240, cap: 240, init: u8(`b`)}
+	mut lk3 := []u8{len: 240, cap: 240, init: u8(`c`)}
+	mut lk4 := []u8{len: 240, cap: 240, init: u8(`d`)}
+	sv := [u8(`1`)]
+	defer {
+		unsafe {
+			lk1.free()
+			lk2.free()
+			lk3.free()
+			lk4.free()
+			sv.free()
+		}
+	}
+	bt_sp3.put(mut pg_sp3, lk1, sv)!
+	bt_sp3.put(mut pg_sp3, lk2, sv)!
+	assert bt_sp3.height() == 2
+	// 3rd key splits leaf + splits height-2 internal root -> height 3:
+	// alloc+write left leaf(2), right leaf(2), left internal(2), right internal(2), new root(2) = 10 writes;
+	// 11th write is write_meta_page (TORN 80B!).
+	pg_sp3.set_fault(pages.FaultSpec{
+		kind:       .torn_write
+		lifetime:   .one_shot
+		after_ops:  11
+		torn_bytes: 80
+	})!
+	if _ := bt_sp3.put(mut pg_sp3, lk3, sv) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_io_failed
+		errors.destroy_error(err)
+	}
+	pg_sp3.clear_fault()
+	mut bt_sp3_re := open_bplus_tree(mut pg_sp3, bt_sp3.meta_page_id(), sp3_cfg)!
+	defer {
+		bt_sp3_re.destroy()
+	}
+	assert bt_sp3_re.height() == 2
+	mut glk1 := bt_sp3_re.get(mut pg_sp3, lk1)!
+	assert glk1.is_found() && pages.equal_bytes(glk1.value_view(), sv)
+	glk1.destroy()
+	mut glk2 := bt_sp3_re.get(mut pg_sp3, lk2)!
+	assert glk2.is_found() && pages.equal_bytes(glk2.value_view(), sv)
+	glk2.destroy()
+	// Confirm height-3 succeeds cleanly without fault.
+	bt_sp3_re.put(mut pg_sp3, lk3, sv)!
+	bt_sp3_re.put(mut pg_sp3, lk4, sv)!
+	assert bt_sp3_re.height() == 3
+}
+
+fn test_manifest_and_lsst_reject_forged_flags_zero_ids_seq_overflow_and_next_tid_regression() ! {
+	mcfg := ManifestConfig{
+		durability:             .memory_only
+		checksum:               .crc32c
+		max_tables_per_version: 16
+	}
+	mcfg_nocrc := ManifestConfig{
+		durability:             .memory_only
+		checksum:               .none_checksum
+		max_tables_per_version: 16
+	}
+
+	// 1. Manifest with unknown flag bits (0x80) must fail closed even with valid CRCs.
+	mut raw_m := encode_manifest_bytes(ManifestVersion{
+		version:       1
+		next_table_id: 2
+		tables:        []TableRef{}
+	}, .crc32c)!
+	defer {
+		unsafe { raw_m.free() }
+	}
+	raw_m[6] |= u8(0x80)
+	hcrc := pages.crc32c(raw_m[0..28])
+	raw_m[28] = u8(hcrc & 0xff)
+	raw_m[29] = u8((hcrc >> 8) & 0xff)
+	raw_m[30] = u8((hcrc >> 16) & 0xff)
+	raw_m[31] = u8((hcrc >> 24) & 0xff)
+	pcrc := pages.crc32c(raw_m[0..raw_m.len - 4])
+	raw_m[raw_m.len - 4] = u8(pcrc & 0xff)
+	raw_m[raw_m.len - 3] = u8((pcrc >> 8) & 0xff)
+	raw_m[raw_m.len - 2] = u8((pcrc >> 16) & 0xff)
+	raw_m[raw_m.len - 1] = u8((pcrc >> 24) & 0xff)
+	if mut bm := open_manifest_memory_from_bytes(raw_m, mcfg) {
+		bm.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_index
+		errors.destroy_error(err)
+	}
+
+	// 2. Manifest with next_table_id == 0 must fail closed on decode.
+	mut raw_zero_tid := encode_manifest_bytes(ManifestVersion{
+		version:       1
+		next_table_id: 0
+		tables:        []TableRef{}
+	}, .crc32c)!
+	defer {
+		unsafe { raw_zero_tid.free() }
+	}
+	if mut bm2 := open_manifest_memory_from_bytes(raw_zero_tid, mcfg) {
+		bm2.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_index
+		errors.destroy_error(err)
+	}
+
+	// 3. Manifest with none_checksum and non-zero CRC must fail closed.
+	mut raw_nocrc := encode_manifest_bytes(ManifestVersion{
+		version:       1
+		next_table_id: 2
+		tables:        []TableRef{}
+	}, .none_checksum)!
+	defer {
+		unsafe { raw_nocrc.free() }
+	}
+	raw_nocrc[28] = 0x01
+	if mut bm3 := open_manifest_memory_from_bytes(raw_nocrc, mcfg_nocrc) {
+		bm3.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_index
+		errors.destroy_error(err)
+	}
+
+	// 4. Manifest.publish regressing next_table_id must fail closed with err_invalid_manifest_ref.
+	mut m := open_manifest_memory(mcfg)!
+	defer {
+		m.destroy()
+	}
+	v1 := ManifestVersion{
+		version:       1
+		next_table_id: 5
+		tables:        []TableRef{}
+	}
+	m.publish(&v1, []u64{})!
+	v2_reg := ManifestVersion{
+		version:       2
+		next_table_id: 3
+		tables:        []TableRef{}
+	}
+	if _ := m.publish(&v2_reg, []u64{}) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_manifest_ref
+		errors.destroy_error(err)
+	}
+
+	// 5. LSST with table_id == 0, ecount == 0, seq == 0, or seq == max_u64 must fail closed.
+	empty_bloom := LsmBloomFilter{}
+	k1 := [u8(`k`)]
+	v_one := [u8(`v`)]
+	defer {
+		unsafe {
+			k1.free()
+			v_one.free()
+		}
+	}
+	mut e_ok := [LsmEntry{
+		key: k1
+		seq: 1
+		val: v_one
+	}]
+	mut e_seq0 := [LsmEntry{
+		key: k1
+		seq: 0
+		val: v_one
+	}]
+	mut e_seqmax := [LsmEntry{
+		key: k1
+		seq: max_u64
+		val: v_one
+	}]
+	defer {
+		unsafe {
+			e_ok.free()
+			e_seq0.free()
+			e_seqmax.free()
+		}
+	}
+
+	raw_tid0 := encode_lsst_bytes_with_bloom(0, 0, e_ok, &empty_bloom, .crc32c)!
+	defer {
+		unsafe { raw_tid0.free() }
+	}
+	if mut r := decode_lsst_bytes(raw_tid0, .crc32c) {
+		r.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_index
+		errors.destroy_error(err)
+	}
+
+	raw_empty := encode_lsst_bytes_with_bloom(1, 0, []LsmEntry{}, &empty_bloom, .crc32c)!
+	defer {
+		unsafe { raw_empty.free() }
+	}
+	if mut r := decode_lsst_bytes(raw_empty, .crc32c) {
+		r.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_index
+		errors.destroy_error(err)
+	}
+
+	raw_s0 := encode_lsst_bytes_with_bloom(1, 0, e_seq0, &empty_bloom, .crc32c)!
+	defer {
+		unsafe { raw_s0.free() }
+	}
+	if mut r := decode_lsst_bytes(raw_s0, .crc32c) {
+		r.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_index
+		errors.destroy_error(err)
+	}
+
+	raw_smax := encode_lsst_bytes_with_bloom(1, 0, e_seqmax, &empty_bloom, .crc32c)!
+	defer {
+		unsafe { raw_smax.free() }
+	}
+	if mut r := decode_lsst_bytes(raw_smax, .crc32c) {
+		r.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_index
+		errors.destroy_error(err)
+	}
+
+	// 6. LsmTree sequence exhaustion must fail atomically BEFORE auto-flushing memtable.
+	mut lsm_lim := open_lsm_memory(LsmConfig{
+		memtable_max_entries: 1
+		memtable_max_bytes:   1024
+		max_key_bytes:        64
+		max_value_bytes:      128
+		max_levels:           4
+		max_snapshots:        4
+		durability:           .memory_only
+		checksum:             .crc32c
+	})!
+	defer {
+		lsm_lim.destroy()
+	}
+	lsm_lim.put(k1, v_one)!
+	assert lsm_lim.run_count() == 0
+	ver_before := lsm_lim.manifest.current_version()
+	lsm_lim.next_seq = max_u64
+	if _ := lsm_lim.put(k1, v_one) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_budget_exceeded
+		errors.destroy_error(err)
+	}
+	assert lsm_lim.run_count() == 0
+	assert lsm_lim.manifest.current_version() == ver_before
+}

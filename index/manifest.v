@@ -26,6 +26,9 @@ fn write_and_replace_manifest(dst_path string, raw []u8, dur pages.DurabilityMod
 }
 
 fn validate_manifest_tables(tables []TableRef, next_table_id u64, max_tables int, err_code int, err_cat errors.Code) ! {
+	if next_table_id == 0 {
+		return errors.new_literal(err_code, err_cat, 'manifest next_table_id must be positive')
+	}
 	if u64(tables.len) > u64(max_tables) {
 		return errors.new_literal(err_budget_exceeded, .limit_exceeded, 'manifest table count exceeds ceiling')
 	}
@@ -134,6 +137,9 @@ fn decode_manifest_bytes(raw []u8, cfg ManifestConfig) !ManifestVersion {
 	if fmt_ver != manifest_format_version || res != 0 {
 		return errors.new_literal(err_corrupt_index, .corrupt, 'unsupported manifest format')
 	}
+	if (flags & ~manifest_flag_crc32c) != 0 {
+		return errors.new_literal(err_corrupt_index, .corrupt, 'unsupported manifest flags')
+	}
 	has_crc := (flags & manifest_flag_crc32c) != 0
 	if cfg.checksum == .crc32c && !has_crc {
 		return errors.new_literal(err_corrupt_index, .corrupt, 'manifest missing required crc32c')
@@ -147,6 +153,8 @@ fn decode_manifest_bytes(raw []u8, cfg ManifestConfig) !ManifestVersion {
 		if hdr_crc != expected_hdr {
 			return errors.new_literal(err_corrupt_index, .corrupt, 'manifest header crc32c mismatch')
 		}
+	} else if hdr_crc != 0 {
+		return errors.new_literal(err_corrupt_index, .corrupt, 'unexpected non-zero manifest header crc')
 	}
 	if u64(tcount) > u64(cfg.max_tables_per_version) {
 		return errors.new_literal(err_budget_exceeded, .limit_exceeded, 'manifest table count exceeds ceiling')
@@ -155,12 +163,14 @@ fn decode_manifest_bytes(raw []u8, cfg ManifestConfig) !ManifestVersion {
 		|| u64(tcount) > u64(raw.len - manifest_min_bytes) / u64(manifest_entry_fixed_bytes) {
 		return errors.new_literal(err_corrupt_index, .corrupt, 'manifest table count exceeds payload')
 	}
+	got_payload := read_u32_le_at(raw, raw.len - 4)!
 	if has_crc {
 		expected_payload := pages.crc32c(raw[0..raw.len - 4])
-		got_payload := read_u32_le_at(raw, raw.len - 4)!
 		if got_payload != expected_payload {
 			return errors.new_literal(err_corrupt_index, .corrupt, 'manifest payload crc32c mismatch')
 		}
+	} else if got_payload != 0 {
+		return errors.new_literal(err_corrupt_index, .corrupt, 'unexpected non-zero manifest payload crc')
 	}
 
 	mut pos := manifest_header_bytes
@@ -419,8 +429,11 @@ pub fn (mut m Manifest) publish(ver &ManifestVersion, valid_table_ids []u64) ! {
 		return errors.new_literal(err_closed, .closed, 'manifest is closed')
 	}
 	m.last_publish_indeterminate = false
-	if ver.version != m.cur_version + 1 {
+	if m.cur_version == max_u64 || ver.version != m.cur_version + 1 {
 		return errors.new_literal(err_invalid_manifest_ref, .conflict, 'manifest version must be strictly cur_version + 1')
+	}
+	if ver.next_table_id == 0 || ver.next_table_id < m.cur_ver.next_table_id {
+		return errors.new_literal(err_invalid_manifest_ref, .conflict, 'manifest next_table_id must be monotonic and positive')
 	}
 	validate_manifest_tables(ver.tables, ver.next_table_id, m.cfg.max_tables_per_version,
 		err_invalid_manifest_ref, .conflict)!

@@ -104,7 +104,7 @@ pub fn (c WalConfig) validate() ! {
 	}
 	overhead := u64(wal_file_header_bytes + wal_overhead_bytes)
 	if c.max_record_bytes == 0 || c.max_wal_bytes == 0
-		|| c.max_record_bytes > u64(max_int) - overhead {
+		|| c.max_record_bytes > u64(max_int) - overhead || c.max_wal_bytes > u64(max_int) {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid wal byte limits')
 	}
 	min_wal := memory.checked_add_u64(c.max_record_bytes, overhead) or {
@@ -450,8 +450,8 @@ fn decode_and_verify_wlhd(buf []u8, expected_wal_id u64, checksum_policy codec.C
 	if hdr.wal_id == 0 || (expected_wal_id != 0 && hdr.wal_id != expected_wal_id) {
 		return errors.new_literal(err_corrupt_record, .corrupt, 'wal_id mismatch in wlhd')
 	}
-	if hdr.next_lsn == 0 {
-		return errors.new_literal(err_corrupt_record, .corrupt, 'wlhd next_lsn must be >= 1')
+	if hdr.next_lsn == 0 || hdr.checkpoint_lsn >= hdr.next_lsn {
+		return errors.new_literal(err_corrupt_record, .corrupt, 'invalid wlhd next_lsn or checkpoint_lsn')
 	}
 	return hdr
 }
@@ -710,8 +710,8 @@ fn (mut w Wal) scan_and_populate(raw []u8, expected_wal_id u64) ! {
 		if rh.wal_id != hdr.wal_id {
 			return errors.new_literal(err_corrupt_record, .corrupt, 'swal wal_id mismatch')
 		}
-		if rh.lsn == 0 || rh.lsn <= prev_global_lsn {
-			return errors.new_literal(err_corrupt_record, .corrupt, 'non-monotonic wal lsn')
+		if rh.lsn == 0 || rh.lsn == max_u64 || rh.lsn <= prev_global_lsn {
+			return errors.new_literal(err_corrupt_record, .corrupt, 'non-monotonic or overflowed wal lsn')
 		}
 		kind := byte_to_wal_record_kind(rh.kind)!
 		img_bytes := u64(rh.before_len) + u64(rh.after_len)
@@ -810,6 +810,11 @@ fn (mut w Wal) scan_and_populate(raw []u8, expected_wal_id u64) ! {
 				tx.last_lsn = rh.lsn
 				match kind {
 					.page_write {
+						if owner := w.page_locks[pid.raw()] {
+							if owner != rh.tx_id {
+								return errors.new_literal(err_corrupt_record, .corrupt, 'strict 2pl page lock conflict in wal')
+							}
+						}
 						tx.undo_next_lsn = rh.lsn
 						w.page_locks[pid.raw()] = rh.tx_id
 					}
@@ -891,10 +896,11 @@ fn recovery_headroom_bytes(cfg WalConfig) u64 {
 
 fn max_open_wal_bytes(cfg WalConfig) u64 {
 	hr := recovery_headroom_bytes(cfg)
-	return memory.checked_add_u64(cfg.max_wal_bytes, hr) or {
+	sum := memory.checked_add_u64(cfg.max_wal_bytes, hr) or {
 		errors.destroy_error(err)
 		return u64(max_int)
 	}
+	return if sum > u64(max_int) { u64(max_int) } else { sum }
 }
 
 // open_file opens or creates a file-backed Wal at path (wal_id == 0 assigns a fresh ID on create;
@@ -922,14 +928,14 @@ pub fn open_file(path string, expected_wal_id u64, cfg WalConfig) !Wal {
 			}
 		}
 	}
-	if file_sz > max_open_wal_bytes(cfg) {
+	if file_sz > max_open_wal_bytes(cfg) || file_sz > u64(max_int) {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'existing wal file exceeds max_wal_bytes')
 	}
 	mut w := Wal{
 		inst_id:      next_instance_id()
 		cfg:          cfg
 		is_mem:       false
-		file_path:    path
+		file_path:    path.clone()
 		file_len:     file_sz
 		fd:           fd
 		win_handle:   win_h
@@ -1181,9 +1187,16 @@ fn (mut w Wal) append_frame_internal(kind WalRecordKind, tx_id u64, prev_lsn u64
 	if total_u64 > u64(max_int) {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'wal frame size overflow')
 	}
+	if w.next_lsn_val == max_u64 {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'wal lsn overflow')
+	}
 	cur_sz := w.size_bytes()
 	cap_limit := if enforce_cap { w.cfg.max_wal_bytes } else { max_open_wal_bytes(w.cfg) }
-	if cur_sz + total_u64 > cap_limit {
+	next_sz := memory.checked_add_u64(cur_sz, total_u64) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'wal size overflow')
+	}
+	if next_sz > cap_limit {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'wal max_wal_bytes exceeded')
 	}
 	lsn := w.next_lsn_val
@@ -1445,6 +1458,20 @@ pub fn (mut w Wal) abort_all_active(ctx &bctx.Context) !u64 {
 	return aborted
 }
 
+// clear_aborted_undo clears pending physical undo watermarks on already-aborted transactions.
+// Intended strictly for logical redo-only WAL consumers (such as storage.Store) that never
+// apply uncommitted writes to physical pages and do not invoke physical ARIES recover().
+pub fn (mut w Wal) clear_aborted_undo() ! {
+	w.check_ready()!
+	for tid, tx in w.txs {
+		if tx.status == .aborted && tx.undo_next_lsn > 0 {
+			mut updated := tx
+			updated.undo_next_lsn = 0
+			w.txs[tid] = updated
+		}
+	}
+}
+
 // flush_to persists and syncs WAL records up to target according to WalConfig.durability.
 pub fn (mut w Wal) flush_to(target Lsn) ! {
 	w.check_ready()!
@@ -1538,12 +1565,21 @@ pub fn (mut w Wal) checkpoint(ctx &bctx.Context, mut pager pages.Pager, retain_f
 	if !retain_from_lsn.is_valid() {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'retain_from_lsn must be >= 1')
 	}
+	if retain_from_lsn.raw() < w.checkpoint_lsn_val {
+		return errors.new_literal(err_checkpoint_unsafe, .conflict, 'retain_from_lsn regresses below checkpoint_lsn')
+	}
 	if retain_from_lsn.raw() > w.durable_lsn_val {
 		return errors.new_literal(err_checkpoint_unsafe, .conflict, 'retain_from_lsn exceeds durable_lsn')
 	}
 	min_act := w.min_active_lsn()
 	if min_act > 0 && retain_from_lsn.raw() > min_act {
 		return errors.new_literal(err_checkpoint_unsafe, .conflict, 'retain_from_lsn exceeds oldest active tx')
+	}
+	for _, tx in w.txs {
+		if tx.status == .aborted && tx.undo_next_lsn > 0 && tx.first_lsn > 0
+			&& retain_from_lsn.raw() > tx.first_lsn {
+			return errors.new_literal(err_checkpoint_unsafe, .conflict, 'retain_from_lsn exceeds unrecovered aborted tx undo chain')
+		}
 	}
 	if min_dirty_page_lsn > 0 && retain_from_lsn.raw() > min_dirty_page_lsn {
 		return errors.new_literal(err_checkpoint_unsafe, .conflict, 'retain_from_lsn exceeds min_dirty_page_lsn')
@@ -1622,8 +1658,21 @@ pub fn (mut w Wal) checkpoint(ctx &bctx.Context, mut pager pages.Pager, retain_f
 		w.mem_buf = new_buf
 	} else {
 		$if !windows {
-			file_atomic_replace_nix(w.file_path, new_buf, w.cfg.durability)!
-			new_fd, file_sz := file_open_nix(w.file_path, false)!
+			mut rep_st := WalAtomicReplaceState{}
+			file_atomic_replace_nix(w.file_path, new_buf, w.cfg.durability, mut rep_st) or {
+				if rep_st.post_rename {
+					file_close_nix(w.fd) or { errors.destroy_error(err) }
+					w.fd = -1
+					w.fenced = true
+				}
+				return err
+			}
+			new_fd, file_sz := file_open_nix(w.file_path, false) or {
+				file_close_nix(w.fd) or { errors.destroy_error(err) }
+				w.fd = -1
+				w.fenced = true
+				return err
+			}
 			old_fd := w.fd
 			w.fd = new_fd
 			w.file_len = file_sz
@@ -1656,6 +1705,22 @@ pub fn (mut w Wal) checkpoint(ctx &bctx.Context, mut pager pages.Pager, retain_f
 	}
 	w.records = new_recs
 	w.checkpoint_lsn_val = retain_from_lsn.raw()
+	// Keep in-memory tx table synchronized with truncated WAL records so reopen parity
+	// holds and subsequent recover() never follows a truncated undo_next_lsn.
+	mut drop_txs := []u64{cap: w.txs.len}
+	defer {
+		if drop_txs.cap > 0 {
+			unsafe { drop_txs.free() }
+		}
+	}
+	for tid, tx in w.txs {
+		if tx.status != .active && tx.undo_next_lsn == 0 && tx.last_lsn < retain_from_lsn.raw() {
+			drop_txs << tid
+		}
+	}
+	for tid in drop_txs {
+		w.txs.delete(tid)
+	}
 	ok = true
 	return CheckpointRecord{
 		checkpoint_lsn: retain_from_lsn
@@ -1743,6 +1808,10 @@ pub fn (mut w Wal) destroy() {
 		w.txs.free()
 		w.page_locks.free()
 	}
+	if w.file_path.len > 0 {
+		unsafe { w.file_path.free() }
+		w.file_path = ''
+	}
 	w.initialized = false
 }
 
@@ -1817,10 +1886,11 @@ fn recover_redo_one(rec WalMemRecord, w &Wal, mut pager pages.Pager) !bool {
 fn recover_undo_one(mut w Wal, mut pager pages.Pager, loser_tx_id u64, orig WalMemRecord) !bool {
 	mut next_undo := u64(0)
 	if orig.prev_lsn > 0 {
-		if prev_rec := find_record_by_lsn(&w, orig.prev_lsn) {
-			if prev_rec.kind != .tx_begin {
-				next_undo = orig.prev_lsn
-			}
+		prev_rec := find_record_by_lsn(&w, orig.prev_lsn) or {
+			return errors.new_literal(err_corrupt_record, .corrupt, 'missing prev_lsn record in undo chain')
+		}
+		if prev_rec.kind != .tx_begin {
+			next_undo = orig.prev_lsn
 		}
 	}
 	mut tx := w.txs[loser_tx_id]
@@ -2231,9 +2301,17 @@ pub fn (mut g CommitGroup) flush(ctx &bctx.Context, mut w Wal) !GroupCommitRepor
 		}
 	}
 	if preflight_err_code == 0 {
-		needed_u64 := u64(n) * u64(wal_overhead_bytes)
-		if w.size_bytes() + needed_u64 > w.cfg.max_wal_bytes {
+		if u64(n) > max_u64 - w.next_lsn_val {
 			preflight_err_code = err_limit_exceeded
+		} else {
+			needed_u64 := u64(n) * u64(wal_overhead_bytes)
+			next_sz := memory.checked_add_u64(w.size_bytes(), needed_u64) or {
+				errors.destroy_error(err)
+				u64(max_u64)
+			}
+			if next_sz > w.cfg.max_wal_bytes {
+				preflight_err_code = err_limit_exceeded
+			}
 		}
 	}
 	if preflight_err_code != 0 {

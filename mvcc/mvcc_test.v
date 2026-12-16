@@ -800,3 +800,98 @@ fn test_savepoint_baseline_preservation_under_read_committed() ! {
 	}
 	s.rollback(mut rc_tx)!
 }
+
+fn test_two_phase_out_of_order_publish_hides_timestamp_hole_and_enforces_fcw_atomicity() ! {
+	mut s := new_mvcc_store(default_cfg())!
+	defer {
+		s.destroy()
+	}
+	ka := [u8(`a`)]
+	kb := [u8(`b`)]
+	va := [u8(`1`)]
+	vb := [u8(`2`)]
+	vc := [u8(`3`)]
+	defer {
+		unsafe {
+			ka.free()
+			kb.free()
+			va.free()
+			vb.free()
+			vc.free()
+		}
+	}
+
+	// Prepare two concurrent disjoint commits: P1 gets cts=1 (key a), P2 gets cts=2 (key b).
+	mut tx1 := s.begin(.snapshot_isolation)!
+	defer {
+		tx1.destroy()
+	}
+	mut tx2 := s.begin(.snapshot_isolation)!
+	defer {
+		tx2.destroy()
+	}
+	s.tx_put(mut tx1, ka, va)!
+	s.tx_put(mut tx2, kb, vb)!
+
+	mut p1 := s.prepare_commit(mut tx1)!
+	defer {
+		p1.destroy()
+	}
+	mut p2 := s.prepare_commit(mut tx2)!
+	defer {
+		p2.destroy()
+	}
+	assert p1.commit_ts() == 1
+	assert p2.commit_ts() == 2
+
+	// Publish P2 (cts=2) BEFORE P1 (cts=1): visible_ts MUST stay at 0 so no snapshot sees a hole!
+	assert s.publish_prepared(mut p2)! == 2
+	assert s.current_ts() == 0
+
+	mut snap_mid := s.snapshot()!
+	assert snap_mid.read_ts() == 0
+	mut rb_mid := s.get_at(snap_mid, kb)!
+	assert !rb_mid.is_found()
+	rb_mid.destroy()
+	s.close_snapshot(mut snap_mid)!
+
+	// Concurrent writer starting at visible_ts=0 trying to write key b MUST conflict with P2 (cts=2).
+	mut tx3 := s.begin(.snapshot_isolation)!
+	defer {
+		tx3.destroy()
+	}
+	s.tx_put(mut tx3, kb, vc)!
+	if _ := s.commit(mut tx3) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_write_conflict
+		errors.destroy_error(err)
+	}
+	s.rollback(mut tx3)!
+
+	// Concurrent writer touching P1's locked key a MUST also conflict while P1 is prepared.
+	mut tx4 := s.begin(.snapshot_isolation)!
+	defer {
+		tx4.destroy()
+	}
+	s.tx_put(mut tx4, ka, vc)!
+	if _ := s.commit(mut tx4) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_write_conflict
+		errors.destroy_error(err)
+	}
+	s.rollback(mut tx4)!
+
+	// Aborting P1 advances visible_ts to 2 (P2 becomes visible, P1's key a remains absent).
+	s.abort_prepared(mut p1)!
+	assert s.current_ts() == 2
+	mut snap_end := s.snapshot()!
+	mut ra_end := s.get_at(snap_end, ka)!
+	mut rb_end := s.get_at(snap_end, kb)!
+	assert !ra_end.is_found()
+	assert rb_end.is_found() && bytes_equal(rb_end.value_view(), vb)
+	ra_end.destroy()
+	rb_end.destroy()
+	s.close_snapshot(mut snap_end)!
+}

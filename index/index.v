@@ -217,6 +217,7 @@ mut:
 	tree_height u32
 	root_id     pages.PageId
 	generation  u64
+	fenced      bool
 	initialized bool
 }
 
@@ -248,6 +249,7 @@ pub fn (t &BPlusTree) root_page_id() pages.PageId {
 // destroy releases in-memory tree metadata idempotently under -gc none.
 pub fn (mut t BPlusTree) destroy() {
 	t.initialized = false
+	t.fenced = false
 	t.alt_meta_id = pages.PageId{}
 	t.entry_count = 0
 	t.tree_height = 0
