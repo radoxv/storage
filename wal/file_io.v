@@ -212,7 +212,13 @@ $if !windows {
 		}
 	}
 
-	fn file_atomic_replace_nix(path string, data []u8, mode pages.DurabilityMode) ! {
+	struct WalAtomicReplaceState {
+	mut:
+		post_rename bool
+	}
+
+	fn file_atomic_replace_nix(path string, data []u8, mode pages.DurabilityMode, mut st WalAtomicReplaceState) ! {
+		st.post_rename = false
 		tmp_path := '${path}.tmp'
 		defer {
 			unsafe { tmp_path.free() }
@@ -250,6 +256,7 @@ $if !windows {
 			C.unlink(&char(ctmp.data))
 			return errors.new_literal(err_io_failed, .unavailable, 'failed to rename wal checkpoint file')
 		}
+		st.post_rename = true
 		if mode == .fsync_full {
 			sync_parent_dir_nix(path)!
 		}
@@ -289,6 +296,8 @@ $if !windows {
 	}
 } $else {
 	fn file_open_win(path string) !(voidptr, u64) {
+		cpath := c_path_copy(path)!
+		unsafe { cpath.free() }
 		wpath := path.to_wide()
 		defer {
 			unsafe { free(voidptr(wpath)) }

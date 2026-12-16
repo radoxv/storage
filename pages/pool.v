@@ -1086,6 +1086,10 @@ pub fn (mut bp BufferPool) unpin(mut pager Pager, handle FrameHandle, dirty bool
 		}
 		eff_lsn := if new_lsn > 0 { new_lsn } else { bp.frames[idx].lsn }
 		if bp.flush_policy == .write_through {
+			if !pager.is_page_allocated(bp.frames[idx].pg_id)
+				|| pager.alloc_gen(bp.frames[idx].pg_id) != bp.frames[idx].alloc_gen {
+				return errors.new_literal(err_pool_pinned, .unavailable, 'stale dirty frame is pinned')
+			}
 			if eff_lsn > durable_wal_lsn {
 				return errors.new_literal(err_wal_order_violation, .conflict, 'dirty unpin lsn exceeds durable wal lsn')
 			}

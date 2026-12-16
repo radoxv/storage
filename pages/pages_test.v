@@ -1156,3 +1156,164 @@ fn test_buffer_pool_clock_pro_failed_miss_bit_exact_state_rollback() ! {
 	}
 	assert bp_clean.stats().resident <= 2
 }
+
+fn test_pager_file_path_owned_after_caller_frees_path() ! {
+	tmp_dir := os.temp_dir()
+	defer {
+		unsafe { tmp_dir.free() }
+	}
+	mut path := '${tmp_dir}${os.path_separator}radoxv_storage_pager_path_uaf_${os.getpid()}.db'
+	clean_path := path.clone()
+	defer {
+		if os.exists(clean_path) {
+			os.rm(clean_path) or { errors.destroy_error(err) }
+		}
+		unsafe { clean_path.free() }
+	}
+	if os.exists(clean_path) {
+		os.rm(clean_path) or { errors.destroy_error(err) }
+	}
+
+	cfg := PagerConfig{
+		page_size:    512
+		max_pages:    8
+		durability:   .fsync_data
+		checksum:     .crc32c
+		zero_on_free: true
+	}
+	mut pg := open_file(path, cfg)!
+	defer {
+		pg.destroy()
+	}
+	// Caller releases its path string under -gc none before inspect_file_mapped().
+	unsafe { path.free() }
+
+	id := pg.allocate_page(.data_page)!
+	mut p := new_page(id, .data_page, 512)!
+	defer {
+		p.destroy()
+	}
+	d := [u8(`o`), `k`]
+	defer {
+		unsafe { d.free() }
+	}
+	p.set_payload(d, 1)!
+	pg.write_page(&p)!
+	pg.sync()!
+
+	mut mapped_len := u64(0)
+	pg.inspect_file_mapped(.portable_copy, mapped_cb_verify, voidptr(&mapped_len))!
+	assert mapped_len == 512
+}
+
+fn test_pager_free_page_zeroes_torn_tail_page_on_reopen() ! {
+	cfg := mem_cfg(512, 8, .crc32c, true)
+	mut pg := open_memory(cfg)!
+	defer {
+		pg.destroy()
+	}
+	p1 := pg.allocate_page(.data_page)!
+	mut pg1 := new_page(p1, .data_page, 512)!
+	defer {
+		pg1.destroy()
+	}
+	v1 := [u8(`p`), `1`]
+	defer {
+		unsafe { v1.free() }
+	}
+	pg1.set_payload(v1, 1)!
+	pg.write_page(&pg1)!
+
+	// Simulate a 100-byte torn write at slot 2 (bytes 512..612) appended to page 1.
+	mut raw := []u8{len: 612, cap: 612}
+	defer {
+		unsafe { raw.free() }
+	}
+	n1 := pg.copy_raw_bytes_into(mut raw)!
+	assert n1 == 512
+	for i in 512 .. 612 {
+		raw[i] = u8(0xab)
+	}
+
+	mut pg_rec := open_memory_from_bytes(raw, cfg)!
+	defer {
+		pg_rec.destroy()
+	}
+	p2 := new_page_id(2)!
+	assert pg_rec.is_page_allocated(p2)
+	assert pg_rec.page_count() == 2
+
+	// Freeing torn tail page under zero_on_free: true must zero its bytes so it stays free on reopen.
+	pg_rec.free_page(p2)!
+	assert !pg_rec.is_page_allocated(p2)
+	assert pg_rec.page_count() == 1
+
+	sz2 := int(pg_rec.raw_size_bytes())
+	mut after := []u8{len: sz2, cap: sz2}
+	defer {
+		unsafe { after.free() }
+	}
+	_ = pg_rec.copy_raw_bytes_into(mut after)!
+
+	mut pg_reopen := open_memory_from_bytes(after, cfg)!
+	defer {
+		pg_reopen.destroy()
+	}
+	assert !pg_reopen.is_page_allocated(p2)
+	assert pg_reopen.page_count() == 1
+}
+
+fn test_buffer_pool_write_through_unpin_rejects_stale_alloc_gen() ! {
+	mut pg := open_memory(mem_cfg(512, 8, .crc32c, true))!
+	defer {
+		pg.destroy()
+	}
+	id := pg.allocate_page(.data_page)!
+	mut bp := new_buffer_pool(&pg, BufferPoolConfig{
+		pool_capacity:      2
+		dirty_flush_policy: .write_through
+		hash_seed:          hash.HashSeed{
+			k0: 11
+			k1: 22
+		}
+	})!
+	defer {
+		bp.destroy()
+	}
+
+	h := bp.pin(mut pg, id, 100)!
+	stale_data := [u8(`s`), `t`, `a`, `l`, `e`]
+	defer {
+		unsafe { stale_data.free() }
+	}
+	bp.write_frame_payload(h, stale_data, 5)!
+
+	// Externally free and reallocate the same PageId with fresh content.
+	pg.free_page(id)!
+	id2 := pg.allocate_page(.data_page)!
+	assert id2.raw() == id.raw()
+	mut fresh := new_page(id2, .data_page, 512)!
+	defer {
+		fresh.destroy()
+	}
+	fresh_data := [u8(`f`), `r`, `e`, `s`, `h`]
+	defer {
+		unsafe { fresh_data.free() }
+	}
+	fresh.set_payload(fresh_data, 20)!
+	pg.write_page(&fresh)!
+
+	// Dirty write-through unpin on stale alloc_gen must fail closed without clobbering fresh page.
+	if _ := bp.unpin(mut pg, h, true, 5, 100) {
+		assert false
+	} else {
+		assert_err_code(err, err_pool_pinned, .unavailable)
+	}
+
+	mut check_pg := pg.read_page(id2)!
+	defer {
+		check_pg.destroy()
+	}
+	assert equal_bytes(check_pg.payload_view(), fresh_data)
+	assert check_pg.lsn() == 20
+}

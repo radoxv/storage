@@ -1212,3 +1212,618 @@ fn test_read_committed_savepoint_rollback_preserves_conflict_baseline() ! {
 	}
 	assert st.stats().durable_lsn == lsn_before
 }
+
+fn test_failed_commit_conflict_releases_mvcc_tx_slot_and_vacuum_pin_immediately() ! {
+	mut cfg := mem_store_cfg()
+	cfg = StoreConfig{
+		...cfg
+		max_active_txs: 2
+	}
+	mut st := open_memory(cfg)!
+	defer {
+		st.destroy()
+	}
+	ctx := bctx.background()
+	k := tbytes('hot')
+	v0 := tbytes('v0')
+	v1 := tbytes('v1')
+	v2 := tbytes('v2')
+	defer {
+		unsafe {
+			k.free()
+			v0.free()
+			v1.free()
+			v2.free()
+		}
+	}
+
+	mut seed := st.begin(&ctx, rw_mem_opts())!
+	seed.put(k, v0)!
+	_ = seed.commit()!
+	seed.destroy()
+
+	// Open two concurrent txs filling max_active_txs = 2.
+	mut tx1 := st.begin(&ctx, rw_mem_opts())!
+	defer {
+		tx1.destroy()
+	}
+	mut tx2 := st.begin(&ctx, rw_mem_opts())!
+	defer {
+		tx2.destroy()
+	}
+	tx1.put(k, v1)!
+	tx2.put(k, v2)!
+	cts1 := tx1.commit()!
+	assert cts1 == 2
+
+	// tx2 conflicts on commit; its MVCC pin and active tx slot MUST be released immediately
+	// even before tx2.destroy() runs at scope exit!
+	if _ := tx2.commit() {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_conflict
+		errors.destroy_error(err)
+	}
+	assert !tx2.is_active()
+
+	// Both active tx slots must now be free AND vacuum(cts1) must see 0 active pins!
+	rep := st.vacuum(&ctx, cts1)!
+	assert rep.active_pins == 0
+	assert rep.reclaimed_versions == 1
+
+	mut tx3 := st.begin(&ctx, rw_mem_opts())!
+	defer {
+		tx3.destroy()
+	}
+	mut tx4 := st.begin(&ctx, rw_mem_opts())!
+	defer {
+		tx4.destroy()
+	}
+	tx3.rollback()!
+	tx4.rollback()!
+}
+
+fn test_recovery_rejects_wal_checkpoint_ahead_of_superblock_oversized_wal_key_and_bad_nocrc_sb() ! {
+	cfg := mem_store_cfg()
+	ctx := bctx.background()
+	k1 := tbytes('k1')
+	k2 := tbytes('long_key_exceeding_tight_cfg')
+	v1 := tbytes('v1')
+	defer {
+		unsafe {
+			k1.free()
+			k2.free()
+			v1.free()
+		}
+	}
+
+	mut st := open_memory(cfg)!
+	defer {
+		st.destroy()
+	}
+	mut tx1 := st.begin(&ctx, rw_mem_opts())!
+	tx1.put(k1, v1)!
+	_ = tx1.commit()!
+	tx1.destroy()
+	_ = st.checkpoint(&ctx)!
+
+	mut p1 := []u8{len: int(cfg.max_pages) * cfg.page_size, cap: int(cfg.max_pages) * cfg.page_size}
+	mut w1 := []u8{len: int(cfg.max_wal_bytes), cap: int(cfg.max_wal_bytes)}
+	defer {
+		unsafe {
+			p1.free()
+			w1.free()
+		}
+	}
+	p1_len, _ := st.export_images_into(mut p1, mut w1)!
+
+	// Advance store with a second commit and second checkpoint so WAL truncates past p1's superblock.
+	mut tx2 := st.begin(&ctx, rw_mem_opts())!
+	tx2.put(k2, v1)!
+	_ = tx2.commit()!
+	tx2.destroy()
+	_ = st.checkpoint(&ctx)!
+
+	mut p2 := []u8{len: int(cfg.max_pages) * cfg.page_size, cap: int(cfg.max_pages) * cfg.page_size}
+	mut w2 := []u8{len: int(cfg.max_wal_bytes), cap: int(cfg.max_wal_bytes)}
+	defer {
+		unsafe {
+			p2.free()
+			w2.free()
+		}
+	}
+	_, w2_len := st.export_images_into(mut p2, mut w2)!
+
+	// 1. Pairing stale superblock (p1) with truncated newer WAL (w2) MUST fail closed with err_corrupt
+	// instead of silently dropping committed records in (sb1.checkpoint_lsn, wal2.checkpoint_lsn].
+	if mut bad := open_memory_from_images(p1[..p1_len], w2[..w2_len], cfg) {
+		bad.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt
+		errors.destroy_error(err)
+	}
+
+	// 2. Reopening with tighter max_key_bytes than a key committed in WAL MUST fail closed.
+	mut st_oversize := open_memory(cfg)!
+	defer {
+		st_oversize.destroy()
+	}
+	mut txo := st_oversize.begin(&ctx, rw_mem_opts())!
+	txo.put(k2, v1)!
+	_ = txo.commit()!
+	txo.destroy()
+	po_len, wo_len := st_oversize.export_images_into(mut p1, mut w1)!
+	tight_cfg := StoreConfig{
+		...cfg
+		max_key_bytes: 8
+	}
+	if mut bad_o := open_memory_from_images(p1[..po_len], w1[..wo_len], tight_cfg) {
+		bad_o.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt
+		errors.destroy_error(err)
+	}
+
+	// 3. Superblock with .none_checksum and non-zero CRC field MUST fail closed.
+	mut sb_raw := encode_superblock(StoreSuperblock{
+		store_id:           123
+		page_size:          512
+		checksum_mode:      2
+		btree_meta_page_id: 3
+		checkpoint_lsn:     0
+		last_commit_ts:     0
+		sb_generation:      1
+	}, .none_checksum)!
+	defer {
+		unsafe { sb_raw.free() }
+	}
+	sb_raw[52] = 0x55
+	if _ := decode_superblock(sb_raw, 512, .none_checksum) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt
+		errors.destroy_error(err)
+	}
+}
+
+fn test_checkpoint_frees_old_btree_pages_even_when_wal_checkpoint_fails() ! {
+	mut cfg := mem_store_cfg()
+	cfg = StoreConfig{
+		...cfg
+		max_pages: 16
+	}
+	mut st := open_memory(cfg)!
+	defer {
+		st.destroy()
+	}
+	ctx := bctx.background()
+	k1 := tbytes('k1')
+	v1 := tbytes('v1')
+	defer {
+		unsafe {
+			k1.free()
+			v1.free()
+		}
+	}
+	mut tx := st.begin(&ctx, rw_mem_opts())!
+	tx.put(k1, v1)!
+	_ = tx.commit()!
+	tx.destroy()
+
+	// Fresh store had 4 pages (2 superblock + 2 initial btree meta). After checkpoint builds new btree
+	// (3 pages: 2 meta + 1 leaf) and syncs superblock, WAL checkpoint fails on injected write fault.
+	// Old dead btree pages (2 pages) MUST still be reclaimed so only 5 pages remain allocated (not 7)!
+	st.set_wal_fault(pages.FaultSpec{
+		kind:      .io_write_error
+		lifetime:  .one_shot
+		after_ops: 1
+	})!
+	if _ := st.checkpoint(&ctx) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_io_failed
+		errors.destroy_error(err)
+	}
+	st.clear_faults()
+	assert st.state.pager.page_count() == 5
+
+	// Follow-up checkpoint must succeed cleanly and preserve k1 across export + reopen.
+	_ = st.checkpoint(&ctx)!
+	mut p_img := []u8{len: int(cfg.max_pages) * cfg.page_size, cap: int(cfg.max_pages) * cfg.page_size}
+	mut w_img := []u8{len: int(cfg.max_wal_bytes), cap: int(cfg.max_wal_bytes)}
+	defer {
+		unsafe {
+			p_img.free()
+			w_img.free()
+		}
+	}
+	plen, wlen := st.export_images_into(mut p_img, mut w_img)!
+	mut st2 := open_memory_from_images(p_img[..plen], w_img[..wlen], cfg)!
+	defer {
+		st2.destroy()
+	}
+	mut rtx := st2.begin(&ctx, ro_mem_opts())!
+	mut g1 := rtx.get(k1)!
+	assert g1.is_found() && pages.equal_bytes(g1.value_view(), v1)
+	g1.destroy()
+	rtx.rollback()!
+	rtx.destroy()
+
+	// Verify redundant meta mirroring on a 1-key checkpoint B+tree: corrupting EITHER meta page
+	// individually must still recover k1 (never silently falling back to an empty gen-1 slot!).
+	meta_a := int(st.state.btree_meta_id.raw() - 1) * cfg.page_size
+	meta_b := int(st.state.btree_meta_id.raw()) * cfg.page_size
+	mut p_corrupt := []u8{len: plen, cap: plen}
+	defer {
+		unsafe { p_corrupt.free() }
+	}
+	slot_offs := [meta_a, meta_b]!
+	for slot_off in slot_offs {
+		for i in 0 .. plen {
+			p_corrupt[i] = p_img[i]
+		}
+		p_corrupt[slot_off + 10] ^= u8(0xff)
+		mut st_m := open_memory_from_images(p_corrupt, w_img[..wlen], cfg)!
+		mut rtx_m := st_m.begin(&ctx, ro_mem_opts())!
+		mut gm := rtx_m.get(k1)!
+		assert gm.is_found() && pages.equal_bytes(gm.value_view(), v1)
+		gm.destroy()
+		rtx_m.rollback()!
+		rtx_m.destroy()
+		st_m.destroy()
+	}
+
+	// Legacy-format tx_abort (undo_next_lsn == 0 after a logical page_write) in an upgraded
+	// Store WAL must recover cleanly and remain checkpointable across subsequent reopens!
+	p1_id := pages.new_page_id(1)!
+	_ = st.state.wal_log.append_begin_deferred(777)!
+	_ = st.state.wal_log.append_page_write_deferred(777, wal.PageWriteDesc{
+		page_id:        p1_id
+		page_kind:      .data_page
+		before_existed: true
+		before_image:   []u8{}
+		after_image:    v1
+	})!
+	_ = st.state.wal_log.append_abort(777)!
+	plen_leg, wlen_leg := st.export_images_into(mut p_img, mut w_img)!
+	mut st_leg := open_memory_from_images(p_img[..plen_leg], w_img[..wlen_leg], cfg)!
+	defer {
+		st_leg.destroy()
+	}
+	k_after := tbytes('after_legacy_abort')
+	defer {
+		unsafe { k_after.free() }
+	}
+	mut tx_leg := st_leg.begin(&ctx, rw_mem_opts())!
+	tx_leg.put(k_after, v1)!
+	_ = tx_leg.commit()!
+	tx_leg.destroy()
+	_ = st_leg.checkpoint(&ctx)!
+	plen_leg2, wlen_leg2 := st_leg.export_images_into(mut p_img, mut w_img)!
+	mut st_leg2 := open_memory_from_images(p_img[..plen_leg2], w_img[..wlen_leg2], cfg)!
+	defer {
+		st_leg2.destroy()
+	}
+	mut rtx_leg := st_leg2.begin(&ctx, ro_mem_opts())!
+	mut gl := rtx_leg.get(k_after)!
+	assert gl.is_found() && pages.equal_bytes(gl.value_view(), v1)
+	gl.destroy()
+	rtx_leg.rollback()!
+	rtx_leg.destroy()
+
+	// File-backed Store under .fsync_data: implicit pager io_sync_error during write_superblock_page
+	// must fence the Store and preserve the new B+Tree (not destroy it while superblock points to it!).
+	sb_dir := '.build/test_store_sb_implicit_sync'
+	cleanup_test_store_dir(sb_dir)
+	defer {
+		cleanup_test_store_dir(sb_dir)
+	}
+	mut f_st := open_file(sb_dir, file_store_cfg())!
+	mut f_tx := f_st.begin(&ctx, TxOptions{
+		access:     .read_write
+		isolation:  .snapshot_isolation
+		durability: .fsync_data
+	})!
+	f_tx.put(k1, v1)!
+	_ = f_tx.commit()!
+	f_tx.destroy()
+	// Syncs during file Store.checkpoint() for 1-key tree:
+	// create_bplus_tree: alloc(2) + write_meta(2) + explicit sync(1) = 5;
+	// put(k1): alloc leaf(1) + write leaf(1) + pre-meta sync(1) + write target_meta(1) + post-meta sync(1) + mirror other_meta(1) = 6;
+	// post-build pager.sync() = 1; write_superblock_page implicit sync = 13th sync!
+	f_st.set_pager_fault(pages.FaultSpec{
+		kind:      .io_sync_error
+		lifetime:  .one_shot
+		after_ops: 13
+	})!
+	if _ := f_st.checkpoint(&ctx) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_io_failed
+		errors.destroy_error(err)
+	}
+	assert f_st.stats().fenced
+	f_st.close()!
+	f_st.destroy()
+
+	// Reopening after fenced implicit superblock sync must recover k1 intact (new B+tree was NOT destroyed!).
+	mut f_st2 := open_file(sb_dir, file_store_cfg())!
+	defer {
+		f_st2.destroy()
+	}
+	mut f_rtx := f_st2.begin(&ctx, TxOptions{
+		access:     .read_only
+		isolation:  .snapshot_isolation
+		durability: .fsync_data
+	})!
+	mut fg := f_rtx.get(k1)!
+	assert fg.is_found() && pages.equal_bytes(fg.value_view(), v1)
+	fg.destroy()
+	f_rtx.rollback()!
+	f_rtx.destroy()
+	f_st2.close()!
+
+	// 9th-sync failure during build_checkpoint_btree (implicit sync on new_bt's first put meta write)
+	// MUST reclaim ALL pages of the unpublished new_bt (both meta slots AND newly allocated leaf)
+	// leaving pager page_count unchanged!
+	leak_dir := '.build/test_store_ckpt_9th_sync'
+	cleanup_test_store_dir(leak_dir)
+	defer {
+		cleanup_test_store_dir(leak_dir)
+	}
+	mut l_st := open_file(leak_dir, file_store_cfg())!
+	defer {
+		l_st.destroy()
+	}
+	mut l_tx := l_st.begin(&ctx, TxOptions{
+		access:     .read_write
+		isolation:  .snapshot_isolation
+		durability: .fsync_data
+	})!
+	l_tx.put(k1, v1)!
+	_ = l_tx.commit()!
+	l_tx.destroy()
+	pages_before_9th := l_st.state.pager.page_count()
+	// 5 syncs in create_bplus_tree + alloc leaf(6) + write leaf(7) + pre-meta sync(8) + write_meta implicit sync(9)!
+	l_st.set_pager_fault(pages.FaultSpec{
+		kind:      .io_sync_error
+		lifetime:  .one_shot
+		after_ops: 9
+	})!
+	if _ := l_st.checkpoint(&ctx) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_io_failed
+		errors.destroy_error(err)
+	}
+	l_st.clear_faults()
+	assert !l_st.stats().fenced
+	assert l_st.state.pager.page_count() == pages_before_9th
+	l_st.close()!
+
+	// Late torn_write (torn_bytes: 88 = 32B header + 56B superblock onto zero-padded slot) during
+	// Store.checkpoint() leaves a valid checksummed superblock on disk; Store MUST fence and
+	// preserve the new B+Tree so reopen recovers k1 intact!
+	mut t_st := open_memory(cfg)!
+	defer {
+		t_st.destroy()
+	}
+	mut t_tx := t_st.begin(&ctx, rw_mem_opts())!
+	t_tx.put(k1, v1)!
+	_ = t_tx.commit()!
+	t_tx.destroy()
+	// Memory pager writes during 1-key checkpoint():
+	// create_bplus_tree: alloc(2) + write_meta(2) = 4;
+	// put(k1): alloc leaf(1) + write leaf(1) + write target_meta(1) + mirror other_meta(1) = 4;
+	// write_superblock_page = 9th write (TORN 88B!).
+	t_st.set_pager_fault(pages.FaultSpec{
+		kind:       .torn_write
+		lifetime:   .one_shot
+		after_ops:  9
+		torn_bytes: 88
+	})!
+	if _ := t_st.checkpoint(&ctx) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_io_failed
+		errors.destroy_error(err)
+	}
+	assert t_st.stats().fenced
+	t_st.clear_faults()
+	pt_len, wt_len := t_st.export_images_into(mut p_img, mut w_img)!
+	mut t_re := open_memory_from_images(p_img[..pt_len], w_img[..wt_len], cfg)!
+	defer {
+		t_re.destroy()
+	}
+	mut t_rtx := t_re.begin(&ctx, ro_mem_opts())!
+	mut tg := t_rtx.get(k1)!
+	assert tg.is_found() && pages.equal_bytes(tg.value_view(), v1)
+	tg.destroy()
+	t_rtx.rollback()!
+	t_rtx.destroy()
+
+	// Store.commit() MUST preflight the 3 required WAL LSNs (begin, page_write, commit) atomically:
+	// with next_lsn == max_u64 - 2, commit fails closed with 0 WAL bytes written and unfenced store!
+	mut lsn_st := open_memory(cfg)!
+	defer {
+		lsn_st.destroy()
+	}
+	// Seed a WAL at next_lsn = max_u64 - 2 via memory reopen from raw header.
+	wal_sz_before := lsn_st.state.wal_log.size_bytes()
+	mut raw_w_lim := []u8{len: int(wal_sz_before), cap: int(wal_sz_before)}
+	defer {
+		unsafe { raw_w_lim.free() }
+	}
+	_ = lsn_st.state.wal_log.copy_raw_bytes_into(mut raw_w_lim)!
+	// Patch WLHD next_lsn (offset 24..32) to max_u64 - 2 and recompute WLHD CRC32C (offset 32..36).
+	near_max := max_u64 - 2
+	for bi in 0 .. 8 {
+		raw_w_lim[24 + bi] = u8((near_max >> u64(bi * 8)) & u64(0xff))
+	}
+	wlhd_crc := pages.crc32c(raw_w_lim[0..32])
+	raw_w_lim[32] = u8(wlhd_crc & 0xff)
+	raw_w_lim[33] = u8((wlhd_crc >> 8) & 0xff)
+	raw_w_lim[34] = u8((wlhd_crc >> 16) & 0xff)
+	raw_w_lim[35] = u8((wlhd_crc >> 24) & 0xff)
+	p_lim_len, _ := lsn_st.export_images_into(mut p_img, mut w_img)!
+	mut lim_st := open_memory_from_images(p_img[..p_lim_len], raw_w_lim, cfg)!
+	defer {
+		lim_st.destroy()
+	}
+	assert lim_st.state.wal_log.next_lsn().raw() == near_max
+	mut lim_tx := lim_st.begin(&ctx, rw_mem_opts())!
+	defer {
+		lim_tx.destroy()
+	}
+	lim_tx.put(k1, v1)!
+	if _ := lim_tx.commit() {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+	assert lim_st.state.wal_log.size_bytes() == wal_sz_before
+	assert lim_st.state.wal_log.next_lsn().raw() == near_max
+	assert lim_st.state.wal_log.active_tx_count() == 0
+	assert !lim_st.stats().fenced
+
+	// Second consecutive checkpoint reusing the original tree's btree_meta_page_id:
+	// a pre-write io_write_error on write_superblock_page leaves the inactive superblock
+	// unchanged (same prior tuple!) so Store MUST roll back new_bt cleanly without false fencing!
+	mut reuse_st := open_memory(cfg)!
+	defer {
+		reuse_st.destroy()
+	}
+	mut r_tx1 := reuse_st.begin(&ctx, rw_mem_opts())!
+	r_tx1.put(k1, v1)!
+	_ = r_tx1.commit()!
+	r_tx1.destroy()
+	// First checkpoint reclaims initial meta pages (3, 4), switching active slot to 2 (new tree at 5, 6, 7).
+	_ = reuse_st.checkpoint(&ctx)!
+	pages_after_c1 := reuse_st.state.pager.page_count()
+
+	k_r2 := tbytes('k_reuse')
+	defer {
+		unsafe { k_r2.free() }
+	}
+	mut r_tx2 := reuse_st.begin(&ctx, rw_mem_opts())!
+	r_tx2.put(k_r2, v1)!
+	_ = r_tx2.commit()!
+	r_tx2.destroy()
+	// Second checkpoint allocates new_bt reusing page 3 (matching inactive slot 1's prior btree_meta_page_id == 3!):
+	// create_bplus_tree(4) + put k1(4) + put k_r2(5: alloc leaf, write leaf, write target_meta, free old leaf, mirror other_meta) = 13 writes;
+	// 14th write is write_superblock_page (FAULT!).
+	writes_before_c2 := reuse_st.state.pager.stats().writes
+	reuse_st.set_pager_fault(pages.FaultSpec{
+		kind:      .io_write_error
+		lifetime:  .one_shot
+		after_ops: 14
+	})!
+	if _ := reuse_st.checkpoint(&ctx) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_io_failed
+		errors.destroy_error(err)
+	}
+	reuse_st.clear_faults()
+	// Verify the fault actually triggered on write #14 (write_superblock_page) and rolled back new_bt cleanly.
+	assert reuse_st.state.pager.stats().writes >= writes_before_c2 + 14
+	assert !reuse_st.stats().fenced
+	assert reuse_st.state.pager.page_count() == pages_after_c1
+}
+
+fn test_untrusted_image_bitflip_and_truncation_property_sweep() ! {
+	cfg := mem_store_cfg()
+	ctx := bctx.background()
+	k1 := tbytes('alpha')
+	v1 := tbytes('one')
+	k2 := tbytes('beta')
+	v2 := tbytes('two')
+	defer {
+		unsafe {
+			k1.free()
+			v1.free()
+			k2.free()
+			v2.free()
+		}
+	}
+
+	mut st := open_memory(cfg)!
+	defer {
+		st.destroy()
+	}
+	mut tx1 := st.begin(&ctx, rw_mem_opts())!
+	tx1.put(k1, v1)!
+	_ = tx1.commit()!
+	tx1.destroy()
+	_ = st.checkpoint(&ctx)!
+	mut tx2 := st.begin(&ctx, rw_mem_opts())!
+	tx2.put(k2, v2)!
+	_ = tx2.commit()!
+	tx2.destroy()
+
+	mut p_img := []u8{len: int(cfg.max_pages) * cfg.page_size, cap: int(cfg.max_pages) * cfg.page_size}
+	mut w_img := []u8{len: int(cfg.max_wal_bytes), cap: int(cfg.max_wal_bytes)}
+	defer {
+		unsafe {
+			p_img.free()
+			w_img.free()
+		}
+	}
+	plen, wlen := st.export_images_into(mut p_img, mut w_img)!
+
+	// Corrupting EVERY byte of the WAL image must fail closed cleanly with 0 leaks under strict_fail.
+	mut w_bad := []u8{len: wlen, cap: wlen}
+	defer {
+		unsafe { w_bad.free() }
+	}
+	for pos in 0 .. wlen {
+		for i in 0 .. wlen {
+			w_bad[i] = w_img[i]
+		}
+		w_bad[pos] ^= u8(0x01)
+		if mut sbad := open_memory_from_images(p_img[..plen], w_bad, cfg) {
+			sbad.destroy()
+			assert false
+		} else {
+			assert errors.code_of(err) == err_corrupt
+			errors.destroy_error(err)
+		}
+	}
+
+	// Deterministic PRNG corruption sweep across pages image (superblock + btree pages):
+	// never panic, never leak; either recover cleanly via redundant intact superblock slot or fail closed.
+	mut p_bad := []u8{len: plen, cap: plen}
+	defer {
+		unsafe { p_bad.free() }
+	}
+	mut seed := u64(0x9e3779b97f4a7c15)
+	for _ in 0 .. 64 {
+		for i in 0 .. plen {
+			p_bad[i] = p_img[i]
+		}
+		seed = seed * u64(6364136223846793005) + u64(1442695040888963407)
+		idx1 := int((seed >> 33) % u64(plen))
+		seed = seed * u64(6364136223846793005) + u64(1442695040888963407)
+		idx2 := int((seed >> 33) % u64(plen))
+		p_bad[idx1] ^= u8(0xff)
+		p_bad[idx2] ^= u8(0x5a)
+		if mut s_try := open_memory_from_images(p_bad, w_img[..wlen], cfg) {
+			mut rtx := s_try.begin(&ctx, ro_mem_opts())!
+			mut g1 := rtx.get(k1)!
+			assert g1.is_found() && pages.equal_bytes(g1.value_view(), v1)
+			g1.destroy()
+			mut g2 := rtx.get(k2)!
+			assert g2.is_found() && pages.equal_bytes(g2.value_view(), v2)
+			g2.destroy()
+			rtx.rollback()!
+			rtx.destroy()
+			s_try.destroy()
+		} else {
+			assert errors.code_of(err) == err_corrupt
+			errors.destroy_error(err)
+		}
+	}
+}

@@ -247,6 +247,8 @@ fn decode_superblock(buf []u8, expected_page_size int, expected_checksum codec.C
 		if crc != computed {
 			return errors.new_literal(err_corrupt, .corrupt, 'superblock crc32c mismatch')
 		}
+	} else if crc != 0 {
+		return errors.new_literal(err_corrupt, .corrupt, 'unexpected non-zero superblock crc')
 	}
 	if store_id == 0 || pg_sz != u32(expected_page_size) || btree_meta < 3 || sb_gen == 0 {
 		return errors.new_literal(err_corrupt, .corrupt, 'superblock invariants violated')

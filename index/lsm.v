@@ -744,16 +744,21 @@ fn decode_lsst_bytes(raw []u8, checksum codec.ChecksumPolicy) !LsmRun {
 	table_id := read_u64_le_at(raw, 8)!
 	ecount := read_u32_le_at(raw, 16)!
 	hdr_crc := read_u32_le_at(raw, 20)!
+	if table_id == 0 || ecount == 0 {
+		return errors.new_literal(err_corrupt_index, .corrupt, 'lsst table_id and entry_count must be positive')
+	}
+	got_payload := read_u32_le_at(raw, raw.len - 4)!
 	if has_crc {
 		expected_hdr := pages.crc32c(raw[0..20])
 		if hdr_crc != expected_hdr {
 			return errors.new_literal(err_corrupt_index, .corrupt, 'lsst header crc32c mismatch')
 		}
 		expected_payload := pages.crc32c(raw[0..raw.len - 4])
-		got_payload := read_u32_le_at(raw, raw.len - 4)!
 		if got_payload != expected_payload {
 			return errors.new_literal(err_corrupt_index, .corrupt, 'lsst payload crc32c mismatch')
 		}
+	} else if hdr_crc != 0 || got_payload != 0 {
+		return errors.new_literal(err_corrupt_index, .corrupt, 'unexpected non-zero lsst crc')
 	}
 
 	mut pos := lsm_header_bytes
@@ -785,6 +790,9 @@ fn decode_lsst_bytes(raw []u8, checksum codec.ChecksumPolicy) !LsmRun {
 		}
 		seq := read_u64_le_at(raw, pos)!
 		pos += 8
+		if seq == 0 || seq == max_u64 {
+			return errors.new_literal(err_corrupt_index, .corrupt, 'invalid lsst entry sequence number')
+		}
 		del_b := raw[pos]
 		pos += 1
 		if del_b > 1 {
@@ -1113,6 +1121,9 @@ fn (mut l LsmTree) write_entry(key []u8, value []u8, deleted bool) ! {
 	if entry_bytes > l.cfg.memtable_max_bytes {
 		return errors.new_literal(err_budget_exceeded, .limit_exceeded, 'entry exceeds memtable_max_bytes')
 	}
+	if l.next_seq == max_u64 {
+		return errors.new_literal(err_budget_exceeded, .limit_exceeded, 'lsm sequence overflow')
+	}
 	if l.memtable.len >= l.cfg.memtable_max_entries
 		|| l.mem_bytes + entry_bytes > l.cfg.memtable_max_bytes {
 		_ = l.flush_memtable()!
@@ -1384,6 +1395,9 @@ pub fn (mut l LsmTree) flush_memtable() !u64 {
 	l.validate_open()!
 	if l.memtable.len == 0 {
 		return u64(0)
+	}
+	if l.next_table_id == max_u64 {
+		return errors.new_literal(err_budget_exceeded, .limit_exceeded, 'lsm table_id overflow')
 	}
 	tid := l.next_table_id
 	mut bloom := build_lsm_bloom(l.memtable, l.cfg)!

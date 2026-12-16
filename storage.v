@@ -405,6 +405,7 @@ fn release_store_state(st_in &StoreState) {
 			st.wal_path.free()
 		}
 		if st.mtx != nil {
+			st.mtx.destroy()
 			free(voidptr(st.mtx))
 		}
 		free(voidptr(st))
@@ -475,9 +476,7 @@ fn map_wal_err(err IError) IError {
 	}
 }
 
-fn map_index_err(err IError) IError {
-	c := errors.code_of(err)
-	errors.destroy_error(err)
+fn map_index_err_code(c int) IError {
 	return match c {
 		index.err_invalid_config {
 			errors.new_literal(err_invalid_config, .invalid_input, 'invalid index config')
@@ -495,6 +494,12 @@ fn map_index_err(err IError) IError {
 		}
 		else { errors.new_literal(err_io_failed, .unavailable, 'index I/O failed') }
 	}
+}
+
+fn map_index_err(err IError) IError {
+	c := errors.code_of(err)
+	errors.destroy_error(err)
+	return map_index_err_code(c)
 }
 
 fn map_mvcc_err(err IError) IError {
@@ -968,6 +973,7 @@ pub fn (mut tx Transaction) commit() !u64 {
 		if errors.code_of(err) == mvcc.err_write_conflict {
 			st.conflicts++
 		}
+		st.mvcc_store.rollback(mut tx.mvcc_tx) or { errors.destroy_error(err) }
 		tx.active = false
 		return map_mvcc_err(err)
 	}
@@ -993,7 +999,25 @@ pub fn (mut tx Transaction) commit() !u64 {
 		tx.active = false
 		return map_pager_err(err)
 	}
+	if u64(kvtx.len) > st.cfg.max_wal_record_bytes {
+		tx.active = false
+		return errors.new_literal(err_disk_full, .limit_exceeded, 'wal record exceeds max_wal_record_bytes')
+	}
+	needed_wal := u64(wal.wal_overhead_bytes) * 3 + u64(kvtx.len)
+	next_wal_sz := memory.checked_add_u64(st.wal_log.size_bytes(), needed_wal) or {
+		errors.destroy_error(err)
+		tx.active = false
+		return errors.new_literal(err_disk_full, .limit_exceeded, 'wal space limit exceeded')
+	}
+	if next_wal_sz > st.cfg.max_wal_bytes {
+		tx.active = false
+		return errors.new_literal(err_disk_full, .limit_exceeded, 'wal space limit exceeded')
+	}
 	wal_tx_id := st.wal_log.next_lsn().raw()
+	if wal_tx_id == 0 || max_u64 - wal_tx_id < 3 {
+		tx.active = false
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'wal lsn space exhausted')
+	}
 
 	_ = st.wal_log.append_begin_deferred(wal_tx_id) or {
 		if st.wal_log.is_fenced() {
@@ -1025,6 +1049,10 @@ pub fn (mut tx Transaction) commit() !u64 {
 			st.fenced = true
 		} else {
 			st.wal_log.append_abort(wal_tx_id) or {
+				errors.destroy_error(err)
+				st.fenced = true
+			}
+			st.wal_log.clear_aborted_undo() or {
 				errors.destroy_error(err)
 				st.fenced = true
 			}
@@ -1221,8 +1249,10 @@ fn upsert_recovered_entry(mut entries []RecoveredEntry, key []u8, val []u8, ts u
 
 struct WalReplayCtx {
 mut:
-	entries []RecoveredEntry
-	max_ts  u64
+	entries         []RecoveredEntry
+	max_ts          u64
+	max_key_bytes   int
+	max_value_bytes int
 }
 
 fn store_wal_replay_cb(lsn u64, tx_id u64, page_id pages.PageId, after_image []u8, user_data voidptr) ! {
@@ -1238,6 +1268,9 @@ fn store_wal_replay_cb(lsn u64, tx_id u64, page_id pages.PageId, after_image []u
 		rctx.max_ts = commit_ts
 	}
 	for i in 0 .. ops.len {
+		if ops[i].key.len > rctx.max_key_bytes || ops[i].val.len > rctx.max_value_bytes {
+			return errors.new_literal(err_corrupt, .corrupt, 'wal replay entry exceeds configured key/value limits')
+		}
 		upsert_recovered_entry(mut rctx.entries, ops[i].key, ops[i].val, commit_ts, ops[i].is_delete)
 	}
 }
@@ -1260,8 +1293,10 @@ fn recover_existing_store(mut pager pages.Pager, mut wal_log wal.Wal, mut ms mvc
 		cur.destroy()
 	}
 	mut rctx := WalReplayCtx{
-		entries: []RecoveredEntry{cap: cfg.max_keys}
-		max_ts:  sb.last_commit_ts
+		entries:         []RecoveredEntry{cap: cfg.max_keys}
+		max_ts:          sb.last_commit_ts
+		max_key_bytes:   cfg.max_key_bytes
+		max_value_bytes: cfg.max_value_bytes
 	}
 	defer {
 		free_recovered_entries(mut rctx.entries)
@@ -1274,6 +1309,13 @@ fn recover_existing_store(mut pager pages.Pager, mut wal_log wal.Wal, mut ms mvc
 		ts, val := decode_btree_val(ent.value_view()) or {
 			ent.destroy()
 			return err
+		}
+		if ent.key_view().len > cfg.max_key_bytes || val.len > cfg.max_value_bytes {
+			if val.cap > 0 {
+				unsafe { val.free() }
+			}
+			ent.destroy()
+			return errors.new_literal(err_corrupt, .corrupt, 'checkpoint entry exceeds configured key/value limits')
 		}
 		if ts > rctx.max_ts {
 			rctx.max_ts = ts
@@ -1305,6 +1347,7 @@ fn recover_existing_store(mut pager pages.Pager, mut wal_log wal.Wal, mut ms mvc
 	}
 	bg_ctx := bctx.background()
 	_ = wal_log.abort_all_active(&bg_ctx) or { return map_wal_err(err) }
+	wal_log.clear_aborted_undo() or { return map_wal_err(err) }
 }
 
 fn create_store_btree_raw(mut pager pages.Pager, bt_cfg index.BPlusTreeConfig) !pages.PageId {
@@ -1483,6 +1526,9 @@ pub fn open_file(dir_path string, cfg StoreConfig) !Store {
 		if sb.checkpoint_lsn > 0 && st.wal_log.next_lsn().raw() <= sb.checkpoint_lsn {
 			return errors.new_literal(err_corrupt, .corrupt, 'wal next_lsn behind superblock checkpoint_lsn')
 		}
+		if st.wal_log.checkpoint_lsn().raw() > sb.checkpoint_lsn {
+			return errors.new_literal(err_corrupt, .corrupt, 'wal checkpoint_lsn ahead of superblock checkpoint_lsn')
+		}
 		recover_existing_store(mut st.pager, mut st.wal_log, mut st.mvcc_store, sb, cfg)!
 	}
 
@@ -1615,6 +1661,9 @@ pub fn open_memory_from_images(pages_raw []u8, wal_raw []u8, cfg StoreConfig) !S
 	}
 	if sb.checkpoint_lsn > 0 && wal_log.next_lsn().raw() <= sb.checkpoint_lsn {
 		return errors.new_literal(err_corrupt, .corrupt, 'wal next_lsn behind superblock checkpoint_lsn')
+	}
+	if wal_log.checkpoint_lsn().raw() > sb.checkpoint_lsn {
+		return errors.new_literal(err_corrupt, .corrupt, 'wal checkpoint_lsn ahead of superblock checkpoint_lsn')
 	}
 	mut ms := mvcc.new_mvcc_store(m_cfg) or { return map_mvcc_err(err) }
 	mut ms_owned := true
@@ -1862,6 +1911,10 @@ pub fn (mut s Store) checkpoint(ctx &bctx.Context) !wal.CheckpointRecord {
 			new_bt.destroy_pages(mut st.pager) or { errors.destroy_error(err) }
 			return map_pager_err(err)
 		}
+		if st.sb_generation == max_u64 {
+			new_bt.destroy_pages(mut st.pager) or { errors.destroy_error(err) }
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'superblock generation overflow')
+		}
 		new_gen := st.sb_generation + 1
 		new_meta_id := new_bt.meta_page_id()
 		cmode := checksum_policy_to_byte(st.cfg.checksum)!
@@ -1874,8 +1927,42 @@ pub fn (mut s Store) checkpoint(ctx &bctx.Context) !wal.CheckpointRecord {
 			last_commit_ts:     snap_ts
 			sb_generation:      new_gen
 		}
-		write_superblock_page(mut st.pager, target_pid, sb, st.cfg.checksum, durable_lsn.raw()) or {
+		prev_has_sb, prev_sb := read_superblock_slot(mut st.pager, target_slot, st.cfg.page_size,
+			st.cfg.checksum) or {
 			new_bt.destroy_pages(mut st.pager) or { errors.destroy_error(err) }
+			return err
+		}
+		sb_syncs_before := st.pager.stats().syncs
+		write_superblock_page(mut st.pager, target_pid, sb, st.cfg.checksum, durable_lsn.raw()) or {
+			mut published := st.pager.stats().syncs > sb_syncs_before
+			if !published {
+				if has_sb, got_sb := read_superblock_slot(mut st.pager, target_slot,
+					st.cfg.page_size, st.cfg.checksum)
+				{
+					if has_sb {
+						unchanged := prev_has_sb && got_sb.store_id == prev_sb.store_id
+							&& got_sb.page_size == prev_sb.page_size
+							&& got_sb.checksum_mode == prev_sb.checksum_mode
+							&& got_sb.btree_meta_page_id == prev_sb.btree_meta_page_id
+							&& got_sb.checkpoint_lsn == prev_sb.checkpoint_lsn
+							&& got_sb.last_commit_ts == prev_sb.last_commit_ts
+							&& got_sb.sb_generation == prev_sb.sb_generation
+						if !unchanged {
+							published = true
+						}
+					}
+				} else {
+					// Verification read failed with non-corrupt I/O error: treat status as unknown (fail closed).
+					errors.destroy_error(err)
+					published = true
+				}
+			}
+			if published {
+				// Superblock publication status is confirmed or unknown: fence store and preserve both trees.
+				st.fenced = true
+			} else {
+				new_bt.destroy_pages(mut st.pager) or { errors.destroy_error(err) }
+			}
 			return err
 		}
 		st.pager.sync() or {
@@ -1891,22 +1978,34 @@ pub fn (mut s Store) checkpoint(ctx &bctx.Context) !wal.CheckpointRecord {
 		st.checkpoint_lsn = durable_lsn.raw()
 		new_bt.destroy()
 
-		ckpt := st.wal_log.checkpoint(ctx, mut st.pager, durable_lsn, 0) or {
-			return map_wal_err(err)
-		}
+		mut reclaim_err_code := 0
 		if old_meta_id.is_valid() && old_meta_id != st.btree_meta_id {
 			mut old_bt := &index.BPlusTree{}
 			defer {
 				old_bt.destroy()
 				unsafe { free(voidptr(old_bt)) }
 			}
-			res := index.open_bplus_tree(mut st.pager, old_meta_id, bt_cfg) or {
-				return map_index_err(err)
+			if res := index.open_bplus_tree(mut st.pager, old_meta_id, bt_cfg) {
+				unsafe {
+					*old_bt = res
+				}
+				old_bt.destroy_pages(mut st.pager) or {
+					reclaim_err_code = errors.code_of(err)
+					errors.destroy_error(err)
+				}
+			} else {
+				reclaim_err_code = errors.code_of(err)
+				errors.destroy_error(err)
 			}
-			unsafe {
-				*old_bt = res
+		}
+		ckpt := st.wal_log.checkpoint(ctx, mut st.pager, durable_lsn, 0) or {
+			if st.wal_log.is_fenced() {
+				st.fenced = true
 			}
-			old_bt.destroy_pages(mut st.pager) or { return map_index_err(err) }
+			return map_wal_err(err)
+		}
+		if reclaim_err_code != 0 {
+			return map_index_err_code(reclaim_err_code)
 		}
 		return ckpt
 	}
@@ -1920,7 +2019,12 @@ pub fn (mut s Store) checkpoint(ctx &bctx.Context) !wal.CheckpointRecord {
 			remaining_recs: 0
 		}
 	}
-	ckpt := st.wal_log.checkpoint(ctx, mut st.pager, durable_lsn, 0) or { return map_wal_err(err) }
+	ckpt := st.wal_log.checkpoint(ctx, mut st.pager, durable_lsn, 0) or {
+		if st.wal_log.is_fenced() {
+			st.fenced = true
+		}
+		return map_wal_err(err)
+	}
 	return ckpt
 }
 

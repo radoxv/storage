@@ -950,3 +950,192 @@ fn test_compacted_torn_tail_preserves_contiguous_seq_and_strict_reopen() ! {
 	assert j5.last_seq() == 3
 	assert j5.next_seq() == 4
 }
+
+fn test_compact_before_below_prior_floor_preserves_reopen_and_monotonic_seq() ! {
+	cfg := mem_cfg(.strict_fail, .crc32c, 256, 8192)
+	mut j := open_memory(cfg)!
+	defer {
+		j.destroy()
+	}
+	ev := [u8(`e`), `v`]
+	st := [u8(`s`), `5`]
+	defer {
+		unsafe {
+			ev.free()
+			st.free()
+		}
+	}
+	for _ in 0 .. 5 {
+		_ = j.append(ev)!
+	}
+	mut snap := j.snapshot(st)!
+	snap.destroy()
+
+	// Compact to floor 4 (retains seq 4, 5).
+	_ = j.compact_before(4)!
+	assert j.first_seq() == 4
+	assert j.last_seq() == 5
+	assert j.next_seq() == 6
+
+	// Repeating compact_before with a lower floor (2 < 4) must NOT regress JRHD.next_seq!
+	_ = j.compact_before(2)!
+	sz1 := int(j.size_bytes())
+	mut raw1 := []u8{len: sz1, cap: sz1}
+	defer {
+		unsafe { raw1.free() }
+	}
+	n1 := j.copy_raw_bytes_into(mut raw1)!
+	mut reopened1 := open_memory_from_bytes(raw1[..n1], cfg)!
+	defer {
+		reopened1.destroy()
+	}
+	assert reopened1.first_seq() == 4
+	assert reopened1.last_seq() == 5
+	assert reopened1.next_seq() == 6
+
+	// Full compaction to floor 6 (0 retained events, next_seq=6), followed by lower floor 2.
+	_ = j.compact_before(6)!
+	assert j.first_seq() == 0
+	assert j.last_seq() == 5
+	assert j.next_seq() == 6
+	_ = j.compact_before(2)!
+	sz2 := int(j.size_bytes())
+	mut raw2 := []u8{len: sz2, cap: sz2}
+	defer {
+		unsafe { raw2.free() }
+	}
+	n2 := j.copy_raw_bytes_into(mut raw2)!
+	mut reopened2 := open_memory_from_bytes(raw2[..n2], cfg)!
+	defer {
+		reopened2.destroy()
+	}
+	assert reopened2.first_seq() == 0
+	assert reopened2.last_seq() == 5
+	assert reopened2.next_seq() == 6
+}
+
+fn encode_jrnl_frame_discard(mut dst []u8, kind RecordKind, seq u64, prev_offset u64, payload []u8, has_crc bool) ! {
+	_ = encode_jrnl_frame(mut dst, kind, seq, prev_offset, payload, has_crc)!
+}
+
+fn test_scan_rejects_embedded_snapshot_ahead_of_last_seq_and_fuzz_bitflips() ! {
+	cfg := mem_cfg(.strict_fail, .crc32c, 256, 8192)
+	trunc_cfg := mem_cfg(.truncate_corrupt_tail, .crc32c, 256, 8192)
+
+	// Craft a valid-CRC JRHD + embedded JSNP claiming snapshot_seq=10 while next_seq=3 (last_seq=2 < 10).
+	st_bytes := [u8(`s`), `t`]
+	defer {
+		unsafe { st_bytes.free() }
+	}
+	jsnp_len := record_overhead_bytes + st_bytes.len
+	total := journal_file_header_bytes + jsnp_len
+	mut forged := []u8{len: total, cap: total}
+	defer {
+		unsafe { forged.free() }
+	}
+	encode_jrhd_header(mut forged[0..journal_file_header_bytes], 42, 3, 10, u32(jsnp_len),
+		true)!
+	encode_jsnp_frame_discard_crc(mut forged[journal_file_header_bytes..total], 42, 10,
+		st_bytes, true)!
+	if mut bad := open_memory_from_bytes(forged, cfg) {
+		bad.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_record
+		errors.destroy_error(err)
+	}
+	if mut bad2 := open_memory_from_bytes(forged, trunc_cfg) {
+		bad2.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_record
+		errors.destroy_error(err)
+	}
+
+	// Event record at terminal seq == max_u64 must never wrap next_seq to 0 during recovery.
+	ev_max := [u8(`m`), `x`]
+	defer {
+		unsafe { ev_max.free() }
+	}
+	rec_max_len := record_overhead_bytes + ev_max.len
+	mut forged_max := []u8{len: journal_file_header_bytes + rec_max_len, cap: journal_file_header_bytes + rec_max_len}
+	defer {
+		unsafe { forged_max.free() }
+	}
+	encode_jrhd_header(mut forged_max[0..journal_file_header_bytes], 55, max_u64, 0, 0,
+		true)!
+	encode_jrnl_frame_discard(mut forged_max[journal_file_header_bytes..], .event, max_u64,
+		0, ev_max, true)!
+	if mut bm := open_memory_from_bytes(forged_max, cfg) {
+		bm.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_record
+		errors.destroy_error(err)
+	}
+	// Under truncate_corrupt_tail, the invalid max_u64 tail record is truncated and next_seq stays max_u64 (so append rejects).
+	mut jt_max := open_memory_from_bytes(forged_max, trunc_cfg)!
+	defer {
+		jt_max.destroy()
+	}
+	assert jt_max.next_seq() == max_u64
+	if _ := jt_max.append(ev_max) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+
+	// Deterministic bit-flip and truncation sweep across a valid 3-record journal.
+	mut j := open_memory(cfg)!
+	defer {
+		j.destroy()
+	}
+	ev := [u8(`a`), `b`, `c`, `d`]
+	defer {
+		unsafe { ev.free() }
+	}
+	_ = j.append(ev)!
+	_ = j.append(ev)!
+	_ = j.append(ev)!
+	raw_sz := int(j.size_bytes())
+	mut raw := []u8{len: raw_sz, cap: raw_sz}
+	defer {
+		unsafe { raw.free() }
+	}
+	_ = j.copy_raw_bytes_into(mut raw)!
+
+	// Every strict truncation [0..raw_sz-1] must fail closed cleanly with 0 leaks.
+	for cut in 0 .. raw_sz {
+		if cut == journal_file_header_bytes
+			|| cut == journal_file_header_bytes + record_overhead_bytes + ev.len
+			|| cut == journal_file_header_bytes + (record_overhead_bytes + ev.len) * 2 {
+			continue
+		}
+		if mut jt := open_memory_from_bytes(raw[..cut], cfg) {
+			jt.destroy()
+			assert false
+		} else {
+			assert errors.code_of(err) == err_corrupt_record
+			errors.destroy_error(err)
+		}
+	}
+	// Every single-byte bit flip across the entire image must fail closed under strict_fail.
+	mut flipped := []u8{len: raw_sz, cap: raw_sz}
+	defer {
+		unsafe { flipped.free() }
+	}
+	for pos in 0 .. raw_sz {
+		for k in 0 .. raw_sz {
+			flipped[k] = raw[k]
+		}
+		flipped[pos] ^= u8(0x80)
+		if mut jf := open_memory_from_bytes(flipped, cfg) {
+			jf.destroy()
+			assert false
+		} else {
+			assert errors.code_of(err) == err_corrupt_record
+			errors.destroy_error(err)
+		}
+	}
+}

@@ -183,7 +183,9 @@ pub fn (mut l LsmTree) destroy()
 ## 5. Ownership & Invariants
 
 - `BPlusTree` is a standalone CoW page-backed index (not WAL-transactional on
-  its own); `storage.Store` uses it for atomic CoW checkpoint persistence.
+  its own); `storage.Store` uses it for atomic CoW checkpoint persistence. On an
+  indeterminate metadata or mirror write failure, the handle is fenced
+  (`err_io_failed`) until reopened via `open_bplus_tree`.
 - `ManifestVersion` passed to `publish` is borrowed input (deep-copied);
   `ManifestVersion` returned by `current()` is caller-owned (`destroy()`).
 - `LsmTree.compact` drops a tombstone ONLY at the bottommost level when no

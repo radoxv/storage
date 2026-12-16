@@ -147,6 +147,8 @@ pub fn (mut w Wal) append_commit(tx_id u64) !Lsn
 pub fn (mut w Wal) append_commit_deferred(tx_id u64) !Lsn
 pub fn (mut w Wal) append_abort(tx_id u64) !Lsn
 pub fn (mut w Wal) abort_all_active(ctx &bctx.Context) !u64
+// Strictly for logical redo-only WAL consumers (e.g. storage.Store); never call on a physical ARIES WAL.
+pub fn (mut w Wal) clear_aborted_undo() !
 pub fn (mut w Wal) flush_to(target Lsn) !
 pub fn (mut w Wal) flush_to_tier(target Lsn, tier pages.DurabilityMode) !
 pub fn (w &Wal) verify_page_flush_allowed(page_lsn Lsn) !

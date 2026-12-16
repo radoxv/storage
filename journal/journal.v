@@ -149,7 +149,7 @@ pub fn (c JournalConfig) validate() ! {
 	}
 	overhead := u64(journal_file_header_bytes + record_overhead_bytes)
 	if c.max_record_bytes == 0 || c.max_total_bytes == 0
-		|| c.max_record_bytes > u64(max_int) - overhead {
+		|| c.max_record_bytes > u64(max_int) - overhead || c.max_total_bytes > u64(max_int) {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid journal byte limits')
 	}
 	min_total := memory.checked_add_u64(c.max_record_bytes, overhead) or {
@@ -1042,7 +1042,7 @@ fn scan_and_recover(raw []u8, cfg JournalConfig) !(u64, RecoveryReport, []Journa
 		}
 		if header_valid {
 			if rhdr.kind == 1 {
-				if rhdr.seq != expected_next_event_seq {
+				if rhdr.seq == max_u64 || rhdr.seq != expected_next_event_seq {
 					header_valid = false
 				}
 			} else {
@@ -1147,6 +1147,10 @@ fn scan_and_recover(raw []u8, cfg JournalConfig) !(u64, RecoveryReport, []Journa
 		pos += rec_total
 	}
 
+	if has_snap && snap.seq_val > current_last_seq {
+		return errors.new_literal(err_corrupt_record, .corrupt, 'embedded snapshot sequence exceeds journal last_seq')
+	}
+
 	report := RecoveryReport{
 		journal_id:           jrhd.journal_id
 		valid_records:        valid_records
@@ -1224,7 +1228,7 @@ pub fn open_file(path string, cfg JournalConfig) !Journal {
 		}
 	}
 
-	if file_sz > cfg.max_total_bytes {
+	if file_sz > cfg.max_total_bytes || file_sz > u64(max_int) {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'journal file exceeds max_total_bytes')
 	}
 	mut raw := []u8{len: int(file_sz), cap: int(file_sz)}
@@ -1377,10 +1381,10 @@ pub fn (j &Journal) size_bytes() u64 {
 // copy_raw_bytes_into copies the raw journal bytes into dst, failing atomically if dst is too small.
 pub fn (j &Journal) copy_raw_bytes_into(mut dst []u8) !int {
 	j.check_ready()!
-	total := int(j.report.valid_bytes)
-	if dst.len < total {
+	if j.report.valid_bytes > u64(max_int) || u64(dst.len) < j.report.valid_bytes {
 		return errors.new_literal(err_buffer_too_small, .invalid_input, 'destination buffer too small for journal bytes')
 	}
+	total := int(j.report.valid_bytes)
 	if j.is_mem {
 		for i in 0 .. total {
 			dst[i] = j.mem_buf[i]
@@ -1419,6 +1423,9 @@ pub fn (mut j Journal) clear_fault() {
 // Note: under .buffered_write, append does NOT imply fsync (RecordMeta.synced == false).
 pub fn (mut j Journal) append(payload []u8) !RecordMeta {
 	j.check_writable()!
+	if j.report.next_seq == 0 || j.report.next_seq == max_u64 {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'journal sequence number overflow')
+	}
 	if u64(payload.len) > j.cfg.max_record_bytes {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'payload exceeds max_record_bytes')
 	}
@@ -1748,14 +1755,18 @@ pub fn (mut j Journal) compact_before(seq_floor u64) !u64 {
 
 	mut new_size := u64(journal_file_header_bytes) + u64(jsnp_len)
 	mut retained_count := 0
+	mut first_retained_preview := u64(0)
 	for i in 0 .. j.entries.len {
 		e := j.entries[i]
 		if e.kind == .event && e.seq >= seq_floor {
+			if first_retained_preview == 0 {
+				first_retained_preview = e.seq
+			}
 			new_size += u64(e.total_bytes)
 			retained_count++
 		}
 	}
-	if new_size > j.cfg.max_total_bytes {
+	if new_size > j.cfg.max_total_bytes || new_size > u64(max_int) {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'compacted journal exceeds max_total_bytes')
 	}
 
@@ -1768,7 +1779,12 @@ pub fn (mut j Journal) compact_before(seq_floor u64) !u64 {
 		}
 	}
 
-	encode_jrhd_header(mut new_buf[0..journal_file_header_bytes], j.jid, seq_floor,
+	effective_base := if first_retained_preview > 0 {
+		first_retained_preview
+	} else {
+		j.report.next_seq
+	}
+	encode_jrhd_header(mut new_buf[0..journal_file_header_bytes], j.jid, effective_base,
 		j.latest_snap.seq_val, u32(jsnp_len), has_crc)!
 	encode_jsnp_frame_discard_crc(mut new_buf[journal_file_header_bytes..journal_file_header_bytes + jsnp_len],
 		j.jid, j.latest_snap.seq_val, j.latest_snap.payload, has_crc)!

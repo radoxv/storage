@@ -314,6 +314,8 @@ $if !windows {
 	}
 } $else {
 	fn file_open_win(path string) !(voidptr, u64) {
+		cpath := c_path_copy(path)!
+		unsafe { cpath.free() }
 		wpath := path.to_wide()
 		defer {
 			unsafe { free(voidptr(wpath)) }
