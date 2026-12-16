@@ -144,7 +144,7 @@ then.bool_secondary = true
 then.text_output = "cp_p1"
 
 [approval]
-behavior_ref = "dr2b:22a15bbbb7ef"
+behavior_ref = "dr2b:451a3d039019"
 assurance_ref = "dr2a:3b3724d1012a"
 by = "Lukasz Radkiewicz"
-at = 2026-12-11T11:31:29Z
+at = 2026-12-16T15:06:36Z
