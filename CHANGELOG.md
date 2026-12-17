@@ -2,8 +2,7 @@
 
 User-visible changes, newest release first.
 
-## [Unreleased]
-
+## 0.2.1
 - **`storage.pages`:** clone and free `Pager.file_path` under `-gc none` (eliminating a use-after-free in `inspect_file_mapped`), validate interior NUL bytes on Windows `open_file`, use overflow-safe `u64` slot arithmetic in `open_memory_from_bytes`, zero torn tail pages on `Pager.free_page` under `zero_on_free: true` so freed torn slots do not resurrect on reopen, and check `alloc_gen` on `BufferPool.unpin` under `.write_through` so stale handles fail closed instead of overwriting reallocated pages.
 - **`storage.journal`:** anchor `Journal.compact_before` header `next_seq` to the effective retained base sequence so repeated compaction with a lower `seq_floor` never corrupts or regresses sequence numbers on reopen, reject embedded snapshots ahead of `last_seq` (including after tail truncation) and terminal `seq == max_u64` events during recovery, enforce `max_total_bytes <= max_int` and `next_seq` overflow guards consistently across write/reopen paths, and validate interior NUL bytes on Windows `open_file`.
 - **`storage.wal`:** clone and free `Wal.file_path` under `-gc none` (eliminating a use-after-free in `checkpoint`), block `checkpoint` from truncating unrecovered `.aborted` physical undo chains (`undo_next_lsn > 0`) or regressing `checkpoint_lsn` while preserving physical undo on `abort_all_active()`, add `Wal.clear_aborted_undo()` for logical redo-only WAL consumers (`storage.Store`, including legacy on-disk abort records), fence POSIX post-rename failures (both parent-dir fsync and reopen), fail closed on missing `prev_lsn` records in `recover` undo chains, enforce `max_wal_bytes <= max_int`, preflight `CommitGroup.flush` LSN and byte-budget overflow, reject forged `WLHD`/`SWAL` headers (`checkpoint_lsn >= next_lsn`, LSN overflow, and 2PL active page lock conflicts), and validate interior NUL bytes on Windows `open_file`.

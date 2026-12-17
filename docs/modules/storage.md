@@ -83,7 +83,7 @@
 ## 3. Public API Surface
 
 ```v
-pub const version = '0.2.0'
+pub const version = '0.2.1'
 pub const store_superblock_magic = [u8(`S`), `T`, `S`, `B`]!
 pub const store_format_version = u16(1)
 
