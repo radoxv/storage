@@ -1317,3 +1317,141 @@ fn test_buffer_pool_write_through_unpin_rejects_stale_alloc_gen() ! {
 	assert equal_bytes(check_pg.payload_view(), fresh_data)
 	assert check_pg.lsn() == 20
 }
+
+fn test_pager_write_epoch_fault_and_backing_observers() ! {
+	zero_pg := Pager{}
+	assert zero_pg.write_epoch() == 0
+	assert !zero_pg.has_active_fault()
+	assert !zero_pg.is_file_backed()
+
+	mut pg := open_memory(mem_cfg(512, 8, .crc32c, true))!
+	defer {
+		pg.destroy()
+	}
+	assert !pg.is_file_backed()
+	assert !pg.has_active_fault()
+	e0 := pg.write_epoch()
+	assert e0 == 1
+
+	id := pg.allocate_page(.data_page)!
+	e1 := pg.write_epoch()
+	assert e1 > e0
+
+	mut p := new_page(id, .data_page, 512)!
+	defer {
+		p.destroy()
+	}
+	d := [u8(`e`), `p`]
+	defer {
+		unsafe { d.free() }
+	}
+	p.set_payload(d, 1)!
+	pg.write_page(&p)!
+	e2 := pg.write_epoch()
+	assert e2 > e1
+
+	// Clean reads do not advance write_epoch.
+	mut got := pg.read_page(id)!
+	got.destroy()
+	assert pg.write_epoch() == e2
+
+	// Fault configuration changes advance write_epoch and toggle has_active_fault.
+	pg.set_fault(FaultSpec{
+		kind:      .io_write_error
+		lifetime:  .one_shot
+		after_ops: 1
+	})!
+	e3 := pg.write_epoch()
+	assert e3 > e2
+	assert pg.has_active_fault()
+
+	// Even a failing write advances write_epoch and consumes the one-shot fault.
+	if _ := pg.write_page(&p) {
+		assert false
+	} else {
+		assert_err_code(err, err_io_failed, .unavailable)
+	}
+	e4 := pg.write_epoch()
+	assert e4 > e3
+	assert !pg.has_active_fault()
+
+	pg.free_page(id)!
+	e5 := pg.write_epoch()
+	assert e5 > e4
+
+	// Epoch saturates permanently at 0 upon max_u64 exhaustion (no wraparound).
+	pg.write_epoch = max_u64 - 1
+	pg.clear_fault()
+	assert pg.write_epoch() == max_u64
+	pg.clear_fault()
+	assert pg.write_epoch() == 0
+	pg.clear_fault()
+	assert pg.write_epoch() == 0
+
+	pg.close()!
+	assert pg.write_epoch() == 0
+	assert !pg.has_active_fault()
+
+	// File-backed pager reports is_file_backed() == true until destroyed.
+	tmp_dir := os.temp_dir()
+	defer {
+		unsafe { tmp_dir.free() }
+	}
+	fpath := '${tmp_dir}${os.path_separator}radoxv_storage_pager_epoch_${os.getpid()}.db'
+	defer {
+		if os.exists(fpath) {
+			os.rm(fpath) or { errors.destroy_error(err) }
+		}
+		unsafe { fpath.free() }
+	}
+	if os.exists(fpath) {
+		os.rm(fpath) or { errors.destroy_error(err) }
+	}
+	mut fpg := open_file(fpath, PagerConfig{
+		page_size:    512
+		max_pages:    8
+		durability:   .buffered_write
+		checksum:     .crc32c
+		zero_on_free: true
+	})!
+	assert fpg.is_file_backed()
+	assert fpg.write_epoch() == 1
+	p1 := fpg.allocate_page(.data_page)!
+	p2_id := new_page_id(2)!
+	assert fpg.is_page_present_on_disk(p1)
+	assert !fpg.is_page_present_on_disk(p2_id)
+	// Write page 2 through a second handle on the same file: absent from fpg's free_map,
+	// yet fpg.is_page_present_on_disk(p2_id) detects the external on-disk page!
+	mut fpg_ext := open_file(fpath, PagerConfig{
+		page_size:    512
+		max_pages:    8
+		durability:   .buffered_write
+		checksum:     .crc32c
+		zero_on_free: true
+	})!
+	p2_ext := fpg_ext.allocate_page(.data_page)!
+	assert p2_ext == p2_id
+	fpg_ext.close()!
+	fpg_ext.destroy()
+	assert !fpg.is_page_allocated(p2_id)
+	assert fpg.is_page_present_on_disk(p2_id)
+	// Inverse check: externally free & zero locally allocated page p1 via a second handle ->
+	// fpg.is_page_present_on_disk(p1) must reflect real backing disk state (false)!
+	mut fpg_ext2 := open_file(fpath, PagerConfig{
+		page_size:    512
+		max_pages:    8
+		durability:   .buffered_write
+		checksum:     .crc32c
+		zero_on_free: true
+	})!
+	fpg_ext2.free_page(p1)!
+	fpg_ext2.close()!
+	fpg_ext2.destroy()
+	assert fpg.is_page_allocated(p1)
+	assert !fpg.is_page_present_on_disk(p1)
+	fpg.close()!
+	assert fpg.write_epoch() == 0
+	assert !fpg.is_page_present_on_disk(p1)
+	fpg.destroy()
+	assert !fpg.is_file_backed()
+}

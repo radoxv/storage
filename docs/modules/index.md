@@ -18,8 +18,12 @@
    atomically switches the single `meta_page` root pointer and monotonic
    `generation` (freeing superseded pages only after meta-page commit).
    Interrupted splits/merges leave the old root 100% intact. Range scans use a
-   **lazy** `RangeCursor.next(mut pager)` checking generation and page CRC32C on
-   every leaf page read.
+   **lazy** `RangeCursor.next(mut pager)` that detects any in-process `Pager`
+   write, allocation, free, fault, or close immediately on the next step via
+   `Pager.write_epoch()` and per-page `alloc_gen` checks, and verifies page
+   headers (and CRC32C checksums when `.crc32c` is configured, plus both on-disk
+   metadata slots on file-backed pagers) on every leaf page read; already-decoded
+   entries in the current leaf are served from memory.
 2. **Atomic Versioned `SMNF` `Manifest`:** CRC32C-verified manifest enforcing
    strict `ver.version == cur_version + 1`, unique `table_id < next_table_id`,
    `min_key <= max_key`, and every `table_id` present in `valid_table_ids`.
@@ -185,7 +189,11 @@ pub fn (mut l LsmTree) destroy()
 - `BPlusTree` is a standalone CoW page-backed index (not WAL-transactional on
   its own); `storage.Store` uses it for atomic CoW checkpoint persistence. On an
   indeterminate metadata or mirror write failure, the handle is fenced
-  (`err_io_failed`) until reopened via `open_bplus_tree`.
+  (`err_io_failed`) until reopened via `open_bplus_tree`. When crash recovery
+  confirms (via two fault-free, stable-epoch reads) a genuinely missing
+  crash-dead newer meta slot, `open_bplus_tree` scrubs that slot back to the
+  surviving committed metadata on a writable `pager` before returning (failing
+  closed if scrubbing cannot complete safely).
 - `ManifestVersion` passed to `publish` is borrowed input (deep-copied);
   `ManifestVersion` returned by `current()` is caller-owned (`destroy()`).
 - `LsmTree.compact` drops a tombstone ONLY at the bottommost level when no

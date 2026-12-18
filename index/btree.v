@@ -138,8 +138,31 @@ fn clone_bytes_at(src []u8, off int, len int) []u8 {
 struct CursorFrame {
 mut:
 	page_id   pages.PageId
+	alloc_gen u64
 	child_idx int
 	key_count int
+}
+
+struct FencedAlloc {
+	pid       pages.PageId
+	alloc_gen u64
+}
+
+struct SpineCheckResult {
+	full_verified     bool
+	unallocated_spine bool
+	external_on_disk  bool
+}
+
+struct MetaReadResult {
+	meta           BTreeMeta
+	spine_verified bool
+	dead_slot_id   pages.PageId
+	slot_fallback  bool
+}
+
+struct AdvanceResult {
+	has_more bool
 }
 
 struct LeafEntry {
@@ -283,16 +306,30 @@ fn allocate_page_mapped(mut pager pages.Pager, kind pages.PageKind) !pages.PageI
 	return pid
 }
 
-fn rollback_allocated_pages(mut pager pages.Pager, mut newly_alloc []pages.PageId) {
+fn rollback_allocated_pages(mut pager pages.Pager, mut t BPlusTree, mut newly_alloc []FencedAlloc) {
 	for i in 0 .. newly_alloc.len {
-		pager.free_page(newly_alloc[i]) or { errors.destroy_error(err) }
+		fa := newly_alloc[i]
+		pager.free_page(fa.pid) or {
+			errors.destroy_error(err)
+			t.append_fenced_alloc(fa)
+		}
 	}
 	newly_alloc.trim(0)
 }
 
-fn free_superseded_pages(mut pager pages.Pager, mut to_free []pages.PageId) {
+fn free_superseded_pages(mut pager pages.Pager, mut t BPlusTree, mut to_free []pages.PageId) {
 	for i in 0 .. to_free.len {
-		pager.free_page(to_free[i]) or { errors.destroy_error(err) }
+		pid := to_free[i]
+		agen := pager.alloc_gen(pid)
+		pager.free_page(pid) or {
+			errors.destroy_error(err)
+			if agen != 0 && pager.is_page_allocated(pid) {
+				t.append_fenced_alloc(FencedAlloc{
+					pid:       pid
+					alloc_gen: agen
+				})
+			}
+		}
 	}
 }
 
@@ -1092,9 +1129,12 @@ fn decode_internal_payload(kind pages.PageKind, view []u8) !InternalNode {
 	}
 }
 
-fn cow_write_page(mut pager pages.Pager, kind pages.PageKind, payload []u8, lsn u64, mut newly_alloc []pages.PageId) !pages.PageId {
+fn cow_write_page(mut pager pages.Pager, kind pages.PageKind, payload []u8, lsn u64, mut newly_alloc []FencedAlloc) !pages.PageId {
 	pid := allocate_page_mapped(mut pager, kind)!
-	newly_alloc << pid
+	newly_alloc << FencedAlloc{
+		pid:       pid
+		alloc_gen: pager.alloc_gen(pid)
+	}
 	mut pg := pages.new_page(pid, kind, pager.page_size()) or {
 		return map_pages_error(err)
 	}
@@ -1161,11 +1201,73 @@ fn (t &BPlusTree) validate_op_pager(pager &pages.Pager) ! {
 	if !t.initialized {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'bplus tree is uninitialized')
 	}
-	if t.fenced {
+	if t.fenced || t.destroying {
 		return errors.new_literal(err_io_failed, .unavailable, 'bplus tree is fenced after indeterminate metadata write')
 	}
 	if pager.id() != t.pager_id {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'pager mismatch')
+	}
+	if pager.stats().closed {
+		return errors.new_literal(err_closed, .closed, 'pager is closed')
+	}
+	if !pager.is_page_allocated(t.meta_id) || !pager.is_page_allocated(t.alt_meta_id)
+		|| pager.alloc_gen(t.meta_id) != t.meta_alloc_gen
+		|| pager.alloc_gen(t.alt_meta_id) != t.alt_alloc_gen {
+		return errors.new_literal(err_corrupt_index, .corrupt, 'btree meta page ownership changed or freed')
+	}
+}
+
+fn (mut t BPlusTree) validate_fresh_mutation_state(mut pager pages.Pager) ! {
+	cur_epoch := pager.write_epoch()
+	if !pager.is_file_backed() && !pager.has_active_fault() && cur_epoch != 0
+		&& cur_epoch == t.verified_pager_epoch {
+		return
+	}
+	mut pbuf := []u8{len: pager.page_size(), cap: pager.page_size()}
+	defer {
+		unsafe { pbuf.free() }
+	}
+	cert := BTreeMeta{
+		root_id:         t.root_id
+		alt_meta_id:     t.alt_meta_id
+		primary_meta_id: t.meta_id
+		entry_count:     t.entry_count
+		generation:      t.generation
+		height:          t.tree_height
+	}
+	had_fault_before := pager.has_active_fault()
+	mut mres := read_latest_btree_meta_with_cert(mut pager, t.meta_id, t.alt_meta_id,
+		true, cert, mut pbuf)!
+	if had_fault_before && !pager.has_active_fault() {
+		mres = read_latest_btree_meta_with_cert(mut pager, t.meta_id, t.alt_meta_id, false,
+			BTreeMeta{}, mut pbuf)!
+	}
+	if mres.slot_fallback && pager.has_active_fault() {
+		return errors.new_literal(err_io_failed, .unavailable, 'cannot trust single-slot metadata fallback while fault is active')
+	}
+	latest := mres.meta
+	if latest.generation != t.generation {
+		return errors.new_literal(err_cursor_invalidated, .conflict, 'btree handle is stale after external mutation')
+	}
+	if latest.root_id != t.root_id || latest.height != t.tree_height
+		|| latest.entry_count != t.entry_count || latest.alt_meta_id != t.alt_meta_id {
+		return errors.new_literal(err_corrupt_index, .corrupt, 'btree meta diverged without advancing generation')
+	}
+	if t.tree_height > 0 && t.root_id.is_valid()
+		&& (!pager.is_page_allocated(t.root_id) || pager.alloc_gen(t.root_id) != t.root_alloc_gen) {
+		return errors.new_literal(err_cursor_invalidated, .conflict, 'btree root page reallocated or freed')
+	}
+	if !had_fault_before && !pager.has_active_fault() && cur_epoch != 0
+		&& pager.write_epoch() == cur_epoch {
+		t.verified_pager_epoch = cur_epoch
+	}
+}
+
+fn (mut t BPlusTree) record_verified_epoch(pager &pages.Pager) {
+	if !pager.has_active_fault() {
+		t.verified_pager_epoch = pager.write_epoch()
+	} else {
+		t.verified_pager_epoch = 0
 	}
 }
 
@@ -1203,72 +1305,184 @@ fn read_page_payload_and_lsn_into(mut pager pages.Pager, id pages.PageId, mut ds
 	return hdr.kind, int(hdr.payload_len), hdr.page_lsn
 }
 
-fn read_meta_slot(mut pager pages.Pager, slot_id pages.PageId, mut pbuf []u8) !BTreeMeta {
+fn btree_meta_equal(a BTreeMeta, b BTreeMeta) bool {
+	return a.root_id == b.root_id && a.alt_meta_id == b.alt_meta_id
+		&& a.primary_meta_id == b.primary_meta_id && a.entry_count == b.entry_count
+		&& a.generation == b.generation && a.height == b.height
+}
+
+fn read_meta_slot_header(mut pager pages.Pager, slot_id pages.PageId, mut pbuf []u8) !BTreeMeta {
 	kind, plen, page_lsn := read_page_payload_and_lsn_into(mut pager, slot_id, mut pbuf)!
 	meta := decode_meta_payload(kind, pbuf[..plen])!
 	if page_lsn != meta.generation {
 		return errors.new_literal(err_corrupt_index, .corrupt, 'btree meta page_lsn mismatch with generation')
 	}
+	return meta
+}
+
+// Extracts alt_meta_id from a structurally framed BTM0 payload matching expected_primary,
+// independent of root/height consistency (allows noncontiguous alt-slot recovery even when
+// an 80B torn primary mirror leaves entry_count != 0 with height == 0).
+fn extract_meta_alt_hint(kind pages.PageKind, view []u8, expected_primary pages.PageId) pages.PageId {
+	if kind != .meta_page || view.len != btree_meta_bytes {
+		return pages.PageId{}
+	}
+	for i in 0 .. 4 {
+		if view[i] != btree_meta_magic[i] {
+			return pages.PageId{}
+		}
+	}
+	ver := read_u16_le_at(view, 4) or {
+		errors.destroy_error(err)
+		return pages.PageId{}
+	}
+	res := read_u16_le_at(view, 6) or {
+		errors.destroy_error(err)
+		return pages.PageId{}
+	}
+	if ver != btree_format_version || res != 0 {
+		return pages.PageId{}
+	}
+	raw_alt := read_u64_le_at(view, 16) or {
+		errors.destroy_error(err)
+		return pages.PageId{}
+	}
+	raw_primary := read_u64_le_at(view, 24) or {
+		errors.destroy_error(err)
+		return pages.PageId{}
+	}
+	if raw_primary != expected_primary.raw() || raw_alt == 0 || raw_alt == raw_primary {
+		return pages.PageId{}
+	}
+	return pages.new_page_id(raw_alt) or {
+		errors.destroy_error(err)
+		pages.PageId{}
+	}
+}
+
+fn validate_meta_spine(mut pager pages.Pager, meta BTreeMeta, mut pbuf []u8) !SpineCheckResult {
+	if meta.height == 0 || !meta.root_id.is_valid() {
+		return SpineCheckResult{
+			full_verified: true
+		}
+	}
+	mut spine_seen := [64]u64{}
+	mut cur := meta.root_id
+	mut full_ok := true
+	for lvl in 0 .. int(meta.height) {
+		if cur == meta.primary_meta_id || cur == meta.alt_meta_id {
+			return errors.new_literal(err_corrupt_index, .corrupt, 'btree spine references meta page')
+		}
+		for prev_i in 0 .. lvl {
+			if spine_seen[prev_i] == cur.raw() {
+				return errors.new_literal(err_corrupt_index, .corrupt, 'cycle detected in btree spine')
+			}
+		}
+		spine_seen[lvl] = cur.raw()
+		if !pager.is_page_allocated(cur) {
+			return SpineCheckResult{
+				full_verified:     false
+				unallocated_spine: true
+				external_on_disk:  pager.is_page_present_on_disk(cur)
+			}
+		}
+		is_leaf_lvl := lvl == int(meta.height) - 1
+		if rkind, rplen := read_page_payload_into(mut pager, cur, mut pbuf) {
+			expected_kind := if is_leaf_lvl {
+				pages.PageKind.index_leaf
+			} else {
+				pages.PageKind.index_internal
+			}
+			if rkind != expected_kind {
+				return errors.new_literal(err_corrupt_index, .corrupt, 'btree meta height mismatches spine page kind')
+			}
+			if !is_leaf_lvl {
+				mut inode := decode_internal_payload(rkind, pbuf[..rplen]) or {
+					if errors.code_of(err) != err_corrupt_index {
+						return err
+					}
+					errors.destroy_error(err)
+					full_ok = false
+					break
+				}
+				next_pid := inode.children[0]
+				inode.destroy()
+				cur = next_pid
+			}
+		} else {
+			if errors.code_of(err) != err_corrupt_index {
+				return err
+			}
+			errors.destroy_error(err)
+			full_ok = false
+			break
+		}
+	}
+	return SpineCheckResult{
+		full_verified: full_ok
+	}
+}
+
+fn read_meta_slot(mut pager pages.Pager, slot_id pages.PageId, mut pbuf []u8) !BTreeMeta {
+	meta := read_meta_slot_header(mut pager, slot_id, mut pbuf)!
 	if meta.height > 0 && u64(meta.height) > pager.page_count() {
 		return errors.new_literal(err_corrupt_index, .corrupt, 'btree height exceeds allocated page count')
 	}
-	if meta.height > 0 && meta.root_id.is_valid() {
-		mut spine_seen := [64]u64{}
-		mut cur := meta.root_id
-		for lvl in 0 .. int(meta.height) {
-			if cur == meta.primary_meta_id || cur == meta.alt_meta_id {
-				return errors.new_literal(err_corrupt_index, .corrupt, 'btree spine references meta page')
-			}
-			for prev_i in 0 .. lvl {
-				if spine_seen[prev_i] == cur.raw() {
-					return errors.new_literal(err_corrupt_index, .corrupt, 'cycle detected in btree spine')
-				}
-			}
-			spine_seen[lvl] = cur.raw()
-			if !pager.is_page_allocated(cur) {
-				return errors.new_literal(err_corrupt_index, .corrupt, 'btree meta spine page is not allocated')
-			}
-			is_leaf_lvl := lvl == int(meta.height) - 1
-			if rkind, rplen := read_page_payload_into(mut pager, cur, mut pbuf) {
-				expected_kind := if is_leaf_lvl {
-					pages.PageKind.index_leaf
-				} else {
-					pages.PageKind.index_internal
-				}
-				if rkind != expected_kind {
-					return errors.new_literal(err_corrupt_index, .corrupt, 'btree meta height mismatches spine page kind')
-				}
-				if !is_leaf_lvl {
-					mut inode := decode_internal_payload(rkind, pbuf[..rplen]) or {
-						if errors.code_of(err) != err_corrupt_index {
-							return err
-						}
-						errors.destroy_error(err)
-						break
-					}
-					next_pid := inode.children[0]
-					inode.destroy()
-					cur = next_pid
-				}
-			} else {
-				if errors.code_of(err) != err_corrupt_index {
-					return err
-				}
-				errors.destroy_error(err)
-				break
-			}
-		}
+	sres := validate_meta_spine(mut pager, meta, mut pbuf)!
+	if sres.unallocated_spine {
+		return errors.new_literal(err_corrupt_index, .corrupt, 'btree meta spine page is not allocated')
 	}
 	return meta
 }
 
-fn read_latest_btree_meta(mut pager pages.Pager, meta_page_id pages.PageId, alt_hint pages.PageId, mut pbuf []u8) !BTreeMeta {
+fn read_latest_btree_meta_with_cert(mut pager pages.Pager, meta_page_id pages.PageId, alt_hint pages.PageId, has_cert bool, cert BTreeMeta, mut pbuf []u8) !MetaReadResult {
 	mut has_a := false
 	mut meta_a := BTreeMeta{}
-	if m_a := read_meta_slot(mut pager, meta_page_id, mut pbuf) {
-		if m_a.primary_meta_id == meta_page_id {
-			has_a = true
-			meta_a = m_a
+	mut spine_verified_a := false
+	mut primary_alt_hint := pages.PageId{}
+	mut saw_external_a := false
+	mut external_a_gen := u64(0)
+	mut dead_a_gen := u64(0)
+	mut dead_b_gen := u64(0)
+	mut slot_b_invalid := false
+	if kind_a, plen_a, lsn_a := read_page_payload_and_lsn_into(mut pager, meta_page_id, mut pbuf) {
+		if kind_a != .meta_page {
+			return errors.new_literal(err_corrupt_index, .corrupt, 'primary btree meta page has non-meta page kind')
+		}
+		// Retain alt_meta_id hint from framed BTM0 primary payload even if root/height/LSN/spine
+		// checks fail (enables noncontiguous alt-slot recovery, including empty->nonempty tears).
+		primary_alt_hint = extract_meta_alt_hint(kind_a, pbuf[..plen_a], meta_page_id)
+		if m_a := decode_meta_payload(kind_a, pbuf[..plen_a]) {
+			if m_a.primary_meta_id == meta_page_id && lsn_a == m_a.generation {
+				if has_cert && btree_meta_equal(m_a, cert) {
+					has_a = true
+					meta_a = m_a
+					spine_verified_a = true
+				} else {
+					if sres := validate_meta_spine(mut pager, m_a, mut pbuf) {
+						if sres.external_on_disk {
+							saw_external_a = true
+							external_a_gen = m_a.generation
+						} else if sres.unallocated_spine {
+							dead_a_gen = m_a.generation
+						} else if m_a.height == 0 || u64(m_a.height) <= pager.page_count() {
+							has_a = true
+							meta_a = m_a
+							spine_verified_a = sres.full_verified
+						}
+					} else {
+						if errors.code_of(err) != err_corrupt_index {
+							return err
+						}
+						errors.destroy_error(err)
+					}
+				}
+			}
+		} else {
+			if errors.code_of(err) != err_corrupt_index {
+				return err
+			}
+			errors.destroy_error(err)
 		}
 	} else {
 		if errors.code_of(err) != err_corrupt_index {
@@ -1281,6 +1495,8 @@ fn read_latest_btree_meta(mut pager pages.Pager, meta_page_id pages.PageId, alt_
 		meta_a.alt_meta_id
 	} else if alt_hint.is_valid() {
 		alt_hint
+	} else if primary_alt_hint.is_valid() {
+		primary_alt_hint
 	} else {
 		pages.new_page_id(meta_page_id.raw() + 1) or {
 			errors.destroy_error(err)
@@ -1288,25 +1504,210 @@ fn read_latest_btree_meta(mut pager pages.Pager, meta_page_id pages.PageId, alt_
 		}
 	}
 
-	if cand_alt.is_valid() && cand_alt != meta_page_id && pager.is_page_allocated(cand_alt) {
-		if meta_b := read_meta_slot(mut pager, cand_alt, mut pbuf) {
-			if meta_b.primary_meta_id == meta_page_id {
-				if !has_a || meta_b.generation > meta_a.generation {
-					return meta_b
-				}
+	if cand_alt.is_valid() && cand_alt != meta_page_id {
+		if !pager.is_page_allocated(cand_alt) {
+			if has_a && cand_alt == meta_a.alt_meta_id {
+				return errors.new_literal(err_corrupt_index, .corrupt, 'btree alt_meta_id is not allocated')
 			}
 		} else {
+			if kind_b, plen_b, lsn_b := read_page_payload_and_lsn_into(mut pager, cand_alt, mut
+				pbuf) {
+				if has_a && cand_alt == meta_a.alt_meta_id && kind_b != .meta_page {
+					return errors.new_literal(err_corrupt_index, .corrupt, 'btree alt_meta_id references non-meta page')
+				}
+				if m_b := decode_meta_payload(kind_b, pbuf[..plen_b]) {
+					if m_b.primary_meta_id != meta_page_id {
+						if has_a && cand_alt == meta_a.alt_meta_id {
+							return errors.new_literal(err_corrupt_index, .corrupt, 'btree alt_meta_id references foreign btree meta page')
+						}
+					} else if lsn_b == m_b.generation && m_b.alt_meta_id == cand_alt {
+						if has_a && m_b.generation == meta_a.generation {
+							if !btree_meta_equal(m_b, meta_a) {
+								// Only treat as an equal-generation conflict if slot B itself is a
+								// fully valid slot (a torn .none_checksum mirror write fails spine
+								// validation and must fall back cleanly to the committed slot A).
+								if sres_b := validate_meta_spine(mut pager, m_b, mut pbuf) {
+									if sres_b.external_on_disk {
+										return errors.new_literal(err_cursor_invalidated, .conflict, 'external tree mutation unverified against local pager bitmap')
+									}
+									if !sres_b.unallocated_spine && sres_b.full_verified
+										&& (m_b.height == 0
+											|| u64(m_b.height) <= pager.page_count()) {
+										return errors.new_literal(err_corrupt_index, .corrupt, 'conflicting equal-generation btree meta slots')
+									}
+								} else {
+									if errors.code_of(err) != err_corrupt_index {
+										return err
+									}
+									errors.destroy_error(err)
+								}
+							}
+						} else if !has_a || m_b.generation > meta_a.generation {
+							if has_cert && btree_meta_equal(m_b, cert) {
+								if saw_external_a && m_b.generation < external_a_gen {
+									return errors.new_literal(err_cursor_invalidated, .conflict, 'external tree mutation unverified against local pager bitmap')
+								}
+								dead_slot := if dead_a_gen > m_b.generation {
+									meta_page_id
+								} else {
+									pages.PageId{}
+								}
+								return MetaReadResult{
+									meta:           m_b
+									spine_verified: true
+									dead_slot_id:   dead_slot
+									slot_fallback:  !has_a
+								}
+							} else {
+								if sres := validate_meta_spine(mut pager, m_b, mut pbuf) {
+									if sres.external_on_disk {
+										return errors.new_literal(err_cursor_invalidated, .conflict, 'external tree mutation unverified against local pager bitmap')
+									}
+									if sres.unallocated_spine {
+										dead_b_gen = m_b.generation
+										slot_b_invalid = true
+									} else if m_b.height == 0
+										|| u64(m_b.height) <= pager.page_count() {
+										if saw_external_a && m_b.generation < external_a_gen {
+											return errors.new_literal(err_cursor_invalidated, .conflict, 'external tree mutation unverified against local pager bitmap')
+										}
+										dead_slot := if dead_a_gen > m_b.generation {
+											meta_page_id
+										} else {
+											pages.PageId{}
+										}
+										return MetaReadResult{
+											meta:           m_b
+											spine_verified: sres.full_verified
+											dead_slot_id:   dead_slot
+											slot_fallback:  !has_a
+										}
+									} else {
+										slot_b_invalid = true
+									}
+								} else {
+									if errors.code_of(err) != err_corrupt_index {
+										return err
+									}
+									errors.destroy_error(err)
+									slot_b_invalid = true
+								}
+							}
+						}
+					} else {
+						slot_b_invalid = true
+					}
+				} else {
+					if errors.code_of(err) != err_corrupt_index {
+						return err
+					}
+					errors.destroy_error(err)
+					slot_b_invalid = true
+				}
+			} else {
+				if errors.code_of(err) != err_corrupt_index {
+					return err
+				}
+				errors.destroy_error(err)
+				slot_b_invalid = true
+			}
+		}
+	}
+
+	if saw_external_a {
+		return errors.new_literal(err_cursor_invalidated, .conflict, 'external tree mutation unverified against local pager bitmap')
+	}
+	if has_a {
+		dead_slot := if dead_b_gen > meta_a.generation { cand_alt } else { pages.PageId{} }
+		return MetaReadResult{
+			meta:           meta_a
+			spine_verified: spine_verified_a
+			dead_slot_id:   dead_slot
+			slot_fallback:  slot_b_invalid
+		}
+	}
+	if !alt_hint.is_valid() && !primary_alt_hint.is_valid() {
+		return scan_reciprocal_alt_slot(mut pager, meta_page_id, cand_alt, mut pbuf)
+	}
+	return errors.new_literal(err_corrupt_index, .corrupt, 'corrupt btree meta page')
+}
+
+fn scan_reciprocal_alt_slot(mut pager pages.Pager, meta_page_id pages.PageId, skip_alt pages.PageId, mut pbuf []u8) !MetaReadResult {
+	ps := u64(pager.page_size())
+	raw_sz := pager.raw_size_bytes()
+	if ps == 0 || raw_sz == 0 {
+		return errors.new_literal(err_corrupt_index, .corrupt, 'corrupt btree meta page')
+	}
+	max_slots := (raw_sz - 1) / ps + 1
+	mut found := false
+	mut best := BTreeMeta{}
+	mut best_verified := false
+	for raw_id := u64(1); raw_id <= max_slots; raw_id++ {
+		if raw_id == meta_page_id.raw() || (skip_alt.is_valid() && raw_id == skip_alt.raw()) {
+			continue
+		}
+		pid := pages.new_page_id(raw_id) or {
+			errors.destroy_error(err)
+			continue
+		}
+		if !pager.is_page_allocated(pid) {
+			continue
+		}
+		kind_s, plen_s, lsn_s := read_page_payload_and_lsn_into(mut pager, pid, mut pbuf) or {
 			if errors.code_of(err) != err_corrupt_index {
 				return err
 			}
 			errors.destroy_error(err)
+			continue
+		}
+		if kind_s != .meta_page {
+			continue
+		}
+		m_s := decode_meta_payload(kind_s, pbuf[..plen_s]) or {
+			if errors.code_of(err) != err_corrupt_index {
+				return err
+			}
+			errors.destroy_error(err)
+			continue
+		}
+		if m_s.primary_meta_id != meta_page_id || m_s.alt_meta_id != pid || lsn_s != m_s.generation {
+			continue
+		}
+		sres := validate_meta_spine(mut pager, m_s, mut pbuf) or {
+			if errors.code_of(err) != err_corrupt_index {
+				return err
+			}
+			errors.destroy_error(err)
+			continue
+		}
+		if sres.external_on_disk {
+			return errors.new_literal(err_cursor_invalidated, .conflict, 'external tree mutation unverified against local pager bitmap')
+		}
+		if sres.unallocated_spine || (m_s.height > 0 && u64(m_s.height) > pager.page_count()) {
+			continue
+		}
+		if !found || m_s.generation > best.generation {
+			found = true
+			best = m_s
+			best_verified = sres.full_verified
+		} else if m_s.generation == best.generation && !btree_meta_equal(m_s, best) {
+			return errors.new_literal(err_corrupt_index, .corrupt, 'conflicting equal-generation btree meta slots')
 		}
 	}
-
-	if has_a {
-		return meta_a
+	if found {
+		return MetaReadResult{
+			meta:           best
+			spine_verified: best_verified
+			slot_fallback:  true
+		}
 	}
 	return errors.new_literal(err_corrupt_index, .corrupt, 'corrupt btree meta page')
+}
+
+fn read_latest_btree_meta(mut pager pages.Pager, meta_page_id pages.PageId, alt_hint pages.PageId, mut pbuf []u8) !BTreeMeta {
+	res := read_latest_btree_meta_with_cert(mut pager, meta_page_id, alt_hint, false,
+		BTreeMeta{}, mut pbuf)!
+	return res.meta
 }
 
 // create_bplus_tree allocates two alternating meta pages on pager and initializes an empty BPlusTree.
@@ -1351,39 +1752,97 @@ pub fn create_bplus_tree(mut pager pages.Pager, cfg BPlusTreeConfig) !BPlusTree 
 		}
 	}
 	return BPlusTree{
-		pager_id:    pager.id()
-		meta_id:     meta_id_a
-		alt_meta_id: meta_id_b
-		cfg:         cfg
-		entry_count: 0
-		tree_height: 0
-		root_id:     pages.PageId{}
-		generation:  1
-		initialized: true
+		pager_id:             pager.id()
+		meta_id:              meta_id_a
+		alt_meta_id:          meta_id_b
+		meta_alloc_gen:       pager.alloc_gen(meta_id_a)
+		alt_alloc_gen:        pager.alloc_gen(meta_id_b)
+		verified_pager_epoch: if !pager.has_active_fault() { pager.write_epoch() } else { u64(0) }
+		cfg:                  cfg
+		entry_count:          0
+		tree_height:          0
+		root_id:              pages.PageId{}
+		generation:           1
+		initialized:          true
 	}
 }
 
 // open_bplus_tree opens and validates an existing BPlusTree rooted at meta_page_id on pager.
+// Note: if crash recovery confirms (via two fault-free, stable-epoch reads) a genuinely missing
+// crash-dead newer meta slot whose spine pages never reached backing storage, open_bplus_tree
+// scrubs that dead slot back to the surviving committed metadata on pager before returning.
 pub fn open_bplus_tree(mut pager pages.Pager, meta_page_id pages.PageId, cfg BPlusTreeConfig) !BPlusTree {
 	if !meta_page_id.is_valid() {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid meta_page_id')
 	}
 	cfg.validate()!
+	if pager.stats().closed {
+		return errors.new_literal(err_closed, .closed, 'pager is closed')
+	}
 	mut pbuf := []u8{len: pager.page_size(), cap: pager.page_size()}
 	defer {
 		unsafe { pbuf.free() }
 	}
-	meta := read_latest_btree_meta(mut pager, meta_page_id, pages.PageId{}, mut pbuf)!
+	mut had_fault := pager.has_active_fault()
+	mut epoch_before := pager.write_epoch()
+	mut mres := read_latest_btree_meta_with_cert(mut pager, meta_page_id, pages.PageId{},
+		false, BTreeMeta{}, mut pbuf)!
+	// If a one-shot read fault was consumed while reading metadata (and no fault remains armed),
+	// re-read once cleanly from a fresh epoch so transient corruption (under either .crc32c or
+	// .none_checksum) cannot select stale metadata or skip legitimate dead-slot scrubbing.
+	if had_fault && !pager.has_active_fault() {
+		had_fault = false
+		epoch_before = pager.write_epoch()
+		mres = read_latest_btree_meta_with_cert(mut pager, meta_page_id, pages.PageId{},
+			false, BTreeMeta{}, mut pbuf)!
+	}
+	if mres.slot_fallback && pager.has_active_fault() {
+		return errors.new_literal(err_io_failed, .unavailable, 'cannot trust single-slot metadata fallback while fault is active')
+	}
+	meta := mres.meta
+	if !pager.is_page_allocated(meta_page_id) || !pager.is_page_allocated(meta.alt_meta_id) {
+		return errors.new_literal(err_corrupt_index, .corrupt, 'btree meta page is not allocated')
+	}
+	// Scrub a genuinely crash-dead newer slot ONLY after two fault-free, stable-epoch reads
+	// confirm the exact dead slot and surviving metadata; if a fault/epoch instability prevents
+	// safe confirmation/scrubbing of a dead slot, fail closed rather than returning an unscrubbed handle.
+	if mres.dead_slot_id.is_valid() {
+		if had_fault || pager.has_active_fault() || epoch_before == 0
+			|| pager.write_epoch() != epoch_before {
+			return errors.new_literal(err_io_failed, .unavailable, 'cannot safely confirm or scrub crash-dead btree meta slot while fault is active')
+		}
+		confirm := read_latest_btree_meta_with_cert(mut pager, meta_page_id, pages.PageId{},
+			false, BTreeMeta{}, mut pbuf)!
+		if confirm.dead_slot_id != mres.dead_slot_id || !btree_meta_equal(confirm.meta, meta)
+			|| pager.has_active_fault() || pager.write_epoch() != epoch_before {
+			return errors.new_literal(err_io_failed, .unavailable, 'crash-dead btree meta slot confirmation unstable')
+		}
+		write_meta_page(mut pager, mres.dead_slot_id, meta)!
+	}
+	verified_ep := if !had_fault && !pager.has_active_fault() {
+		pager.write_epoch()
+	} else {
+		u64(0)
+	}
+	root_agen := if meta.height > 0 && meta.root_id.is_valid() {
+		pager.alloc_gen(meta.root_id)
+	} else {
+		u64(0)
+	}
 	return BPlusTree{
-		pager_id:    pager.id()
-		meta_id:     meta_page_id
-		alt_meta_id: meta.alt_meta_id
-		cfg:         cfg
-		entry_count: meta.entry_count
-		tree_height: meta.height
-		root_id:     meta.root_id
-		generation:  meta.generation
-		initialized: true
+		pager_id:             pager.id()
+		meta_id:              meta_page_id
+		alt_meta_id:          meta.alt_meta_id
+		meta_alloc_gen:       pager.alloc_gen(meta_page_id)
+		alt_alloc_gen:        pager.alloc_gen(meta.alt_meta_id)
+		root_alloc_gen:       root_agen
+		verified_pager_epoch: verified_ep
+		cfg:                  cfg
+		entry_count:          meta.entry_count
+		tree_height:          meta.height
+		root_id:              meta.root_id
+		generation:           meta.generation
+		initialized:          true
 	}
 }
 
@@ -1479,10 +1938,15 @@ fn collect_subtree_pages_allow_shared(mut pager pages.Pager, pid pages.PageId, h
 	inode.destroy()
 }
 
-// Returns true if target slot validly published new_gen (or changed away from prev_meta) OR
-// if reading target slot failed with a non-corrupt I/O error (fail-closed on unknown status).
-// Returns false ONLY when slot is confirmed corrupt (safe fallback) or still equals prev_meta.
-fn meta_slot_may_have_published(mut pager pages.Pager, slot_id pages.PageId, prev_root pages.PageId, prev_count u64, prev_gen u64, prev_height u32) bool {
+// Inspects slot_id after a failed write_meta_page.
+// - If slot_id still equals prev_meta verbatim: returns false (safe to roll back newly_alloc).
+// - If slot_id validly published a new generation or reading failed with non-corrupt I/O:
+//   returns true (indeterminate publication -> fence handle and preserve newly_alloc).
+// - If slot_id is corrupt/torn (err_corrupt_index): scrubs slot_id back to prev_meta BEFORE
+//   allowing rollback of newly_alloc so a torn .none_checksum slot pointing at newly_alloc
+//   cannot resurrect if those freed pages are later reallocated (write_meta_page also syncs
+//   under .fsync_data/.fsync_full). If scrubbing fails, returns true (fence & preserve newly_alloc).
+fn meta_slot_may_have_published(mut pager pages.Pager, slot_id pages.PageId, prev_meta BTreeMeta) bool {
 	mut pbuf := []u8{len: pager.page_size(), cap: pager.page_size()}
 	defer {
 		unsafe { pbuf.free() }
@@ -1490,56 +1954,225 @@ fn meta_slot_may_have_published(mut pager pages.Pager, slot_id pages.PageId, pre
 	m := read_meta_slot(mut pager, slot_id, mut pbuf) or {
 		code := errors.code_of(err)
 		errors.destroy_error(err)
-		return code != err_corrupt_index
+		if code != err_corrupt_index {
+			return true
+		}
+		write_meta_page(mut pager, slot_id, prev_meta) or {
+			errors.destroy_error(err)
+			return true
+		}
+		return false
 	}
-	if m.root_id == prev_root && m.entry_count == prev_count && m.generation == prev_gen
-		&& m.height == prev_height {
+	if btree_meta_equal(m, prev_meta) {
+		return false
+	}
+	// Also treat an empty gen-1 mirrored alt slot (left after open_bplus_tree scrubbed a dead
+	// slot on an empty tree) as unchanged when attempting the gen-1 -> gen-2 first put.
+	if prev_meta.height == 0 && prev_meta.entry_count == 0 && prev_meta.generation == 0
+		&& m.height == 0 && m.entry_count == 0 && m.generation == 1
+		&& m.primary_meta_id == prev_meta.primary_meta_id
+		&& m.alt_meta_id == prev_meta.alt_meta_id {
 		return false
 	}
 	return true
 }
 
+fn (mut t BPlusTree) append_fenced_alloc(fa FencedAlloc) {
+	if !fa.pid.is_valid() {
+		return
+	}
+	if t.fenced_allocs.len >= t.fenced_allocs.cap {
+		new_cap := if t.fenced_allocs.cap == 0 { 8 } else { t.fenced_allocs.cap * 2 }
+		mut next := []FencedAlloc{cap: new_cap}
+		for i in 0 .. t.fenced_allocs.len {
+			next << t.fenced_allocs[i]
+		}
+		if t.fenced_allocs.cap > 0 {
+			unsafe { t.fenced_allocs.free() }
+		}
+		t.fenced_allocs = unsafe { next }
+	}
+	t.fenced_allocs << fa
+}
+
+fn (t &BPlusTree) has_fenced_alloc_match(pager &pages.Pager, pid pages.PageId) bool {
+	if !pid.is_valid() || !pager.is_page_allocated(pid) {
+		return false
+	}
+	cur_agen := pager.alloc_gen(pid)
+	for i in 0 .. t.fenced_allocs.len {
+		if t.fenced_allocs[i].pid == pid && t.fenced_allocs[i].alloc_gen == cur_agen {
+			return true
+		}
+	}
+	return false
+}
+
+fn append_destroy_plan_entry(mut plan []FencedAlloc, fa FencedAlloc) {
+	if !fa.pid.is_valid() || fa.alloc_gen == 0 {
+		return
+	}
+	if plan.len >= plan.cap {
+		new_cap := if plan.cap == 0 { 16 } else { plan.cap * 2 }
+		mut next := []FencedAlloc{cap: new_cap}
+		for i in 0 .. plan.len {
+			next << plan[i]
+		}
+		if plan.cap > 0 {
+			unsafe { plan.free() }
+		}
+		plan = unsafe { next }
+	}
+	plan << fa
+}
+
 // destroy_pages validates the full reachable tree atomically in O(N) before freeing any page,
-// then frees all reachable tree pages and both meta pages on pager and destroys t.
+// snapshots (pid, alloc_gen) for every owned page (subtree, fenced/failed-rollback allocations,
+// and both meta slots) into a resumable destroy_plan, and frees them strictly guarded by
+// alloc_gen so an interrupted destruction retry never frees a reallocated sibling page.
 pub fn (mut t BPlusTree) destroy_pages(mut pager pages.Pager) ! {
 	t.validate_destroy_pager(&pager)!
-	mut collected := []pages.PageId{cap: 16}
-	defer {
-		if collected.cap > 0 {
-			unsafe { collected.free() }
+	if pager.stats().closed {
+		return errors.new_literal(err_closed, .closed, 'pager is closed')
+	}
+	if !t.destroying {
+		if !pager.is_page_allocated(t.meta_id) || pager.alloc_gen(t.meta_id) != t.meta_alloc_gen
+			|| (t.alt_meta_id.is_valid()
+				&& (!pager.is_page_allocated(t.alt_meta_id)
+					|| pager.alloc_gen(t.alt_meta_id) != t.alt_alloc_gen)) {
+			return errors.new_literal(err_corrupt_index, .corrupt, 'btree meta page ownership changed before destroy')
 		}
-	}
-	mut pbuf := []u8{len: pager.page_size(), cap: pager.page_size()}
-	defer {
-		unsafe { pbuf.free() }
-	}
-	mut seen := map[u64]bool{}
-	defer {
-		unsafe { seen.free() }
-	}
-	max_nodes := pager.page_count()
-	if t.tree_height > 0 && t.root_id.is_valid() {
-		collect_subtree_pages(mut pager, t.root_id, t.tree_height, t.meta_id, t.alt_meta_id,
-			max_nodes, mut seen, mut collected, mut pbuf)!
-	}
-	// If t was fenced after an indeterminate metadata publication, also reclaim any newer
-	// generation reachable from the persisted meta slots (propagating read errors before freeing).
-	if t.fenced {
-		latest := read_latest_btree_meta(mut pager, t.meta_id, t.alt_meta_id, mut pbuf)!
-		if latest.height > 0 && latest.root_id.is_valid() && latest.root_id != t.root_id {
-			collect_subtree_pages_allow_shared(mut pager, latest.root_id, latest.height,
-				t.meta_id, t.alt_meta_id, max_nodes, mut seen, mut collected, mut pbuf)!
+		if !t.fenced {
+			t.validate_fresh_mutation_state(mut pager)!
 		}
+		mut collected := []pages.PageId{cap: 16}
+		defer {
+			if collected.cap > 0 {
+				unsafe { collected.free() }
+			}
+		}
+		mut pbuf := []u8{len: pager.page_size(), cap: pager.page_size()}
+		defer {
+			unsafe { pbuf.free() }
+		}
+		mut seen := map[u64]bool{}
+		defer {
+			unsafe { seen.free() }
+		}
+		max_nodes := pager.page_count()
+		// For a fenced handle, verify persisted metadata cleanly (retrying consumed one-shot faults
+		// and rejecting sticky-fault fallbacks) and accept ONLY either t's own committed metadata
+		// OR t's exact recorded indeterminate pending metadata (with root_id ownership proven by
+		// root_alloc_gen or fenced_allocs) before collecting any subtree pages.
+		mut fenced_latest := BTreeMeta{}
+		mut has_fenced_latest := false
+		if t.fenced {
+			had_f := pager.has_active_fault()
+			mut fmres := read_latest_btree_meta_with_cert(mut pager, t.meta_id, t.alt_meta_id,
+				false, BTreeMeta{}, mut pbuf)!
+			if had_f && !pager.has_active_fault() {
+				fmres = read_latest_btree_meta_with_cert(mut pager, t.meta_id, t.alt_meta_id,
+					false, BTreeMeta{}, mut pbuf)!
+			}
+			if fmres.slot_fallback && pager.has_active_fault() {
+				return errors.new_literal(err_io_failed, .unavailable, 'cannot trust single-slot metadata fallback while fault is active')
+			}
+			fenced_latest = fmres.meta
+			cur_meta := BTreeMeta{
+				root_id:         t.root_id
+				alt_meta_id:     t.alt_meta_id
+				primary_meta_id: t.meta_id
+				entry_count:     t.entry_count
+				generation:      t.generation
+				height:          t.tree_height
+			}
+			matches_cur := btree_meta_equal(fenced_latest, cur_meta)
+			matches_pending := t.has_fenced_pending
+				&& btree_meta_equal(fenced_latest, t.fenced_pending_meta)
+			if !matches_cur && !matches_pending {
+				return errors.new_literal(err_cursor_invalidated, .conflict, 'fenced btree handle superseded by newer generation')
+			}
+			if t.tree_height > 0 && t.root_id.is_valid()
+				&& (!pager.is_page_allocated(t.root_id)
+					|| pager.alloc_gen(t.root_id) != t.root_alloc_gen) {
+				return errors.new_literal(err_cursor_invalidated, .conflict, 'fenced btree cached root reallocated or freed')
+			}
+			has_fenced_latest = true
+		}
+		if t.tree_height > 0 && t.root_id.is_valid() {
+			collect_subtree_pages(mut pager, t.root_id, t.tree_height, t.meta_id, t.alt_meta_id,
+				max_nodes, mut seen, mut collected, mut pbuf)!
+		}
+		if has_fenced_latest && fenced_latest.height > 0 && fenced_latest.root_id.is_valid()
+			&& fenced_latest.root_id != t.root_id {
+			// Verify pending root AND every newly reachable descendant outside t's committed
+			// subtree (seen) belongs strictly to t.fenced_allocs with matching alloc_gen.
+			// Existing children promoted by root-collapse are already in seen and accepted cleanly.
+			if fenced_latest.root_id.raw() !in seen
+				&& !t.has_fenced_alloc_match(&pager, fenced_latest.root_id) {
+				return errors.new_literal(err_cursor_invalidated, .conflict, 'fenced btree pending root ownership mismatch')
+			}
+			base_len := collected.len
+			collect_subtree_pages_allow_shared(mut pager, fenced_latest.root_id,
+				fenced_latest.height, t.meta_id, t.alt_meta_id, max_nodes, mut seen, mut
+				collected, mut pbuf)!
+			for k in base_len .. collected.len {
+				if !t.has_fenced_alloc_match(&pager, collected[k]) {
+					return errors.new_literal(err_cursor_invalidated, .conflict, 'fenced btree pending descendant ownership mismatch')
+				}
+			}
+		}
+
+		// Build resumable alloc_gen-bound plan (meta slots first so reverse-order free reclaims
+		// leaves/internal/fenced pages BEFORE freeing meta slots).
+		mut plan := []FencedAlloc{cap: collected.len + t.fenced_allocs.len + 2}
+		if t.alt_meta_id.is_valid() && t.alt_meta_id != t.meta_id
+			&& pager.is_page_allocated(t.alt_meta_id)
+			&& pager.alloc_gen(t.alt_meta_id) == t.alt_alloc_gen {
+			append_destroy_plan_entry(mut plan, FencedAlloc{
+				pid:       t.alt_meta_id
+				alloc_gen: t.alt_alloc_gen
+			})
+		}
+		if t.meta_id.is_valid() && pager.is_page_allocated(t.meta_id)
+			&& pager.alloc_gen(t.meta_id) == t.meta_alloc_gen {
+			append_destroy_plan_entry(mut plan, FencedAlloc{
+				pid:       t.meta_id
+				alloc_gen: t.meta_alloc_gen
+			})
+		}
+		for i in 0 .. collected.len {
+			pid := collected[i]
+			append_destroy_plan_entry(mut plan, FencedAlloc{
+				pid:       pid
+				alloc_gen: pager.alloc_gen(pid)
+			})
+		}
+		for i in 0 .. t.fenced_allocs.len {
+			fa := t.fenced_allocs[i]
+			if !fa.pid.is_valid() || fa.pid == t.meta_id || fa.pid == t.alt_meta_id {
+				continue
+			}
+			raw_id := fa.pid.raw()
+			if raw_id in seen || !pager.is_page_allocated(fa.pid)
+				|| pager.alloc_gen(fa.pid) != fa.alloc_gen {
+				continue
+			}
+			seen[raw_id] = true
+			append_destroy_plan_entry(mut plan, fa)
+		}
+		t.destroy_plan = plan
+		t.destroying = true
+		t.fenced = true
 	}
-	for i := collected.len - 1; i >= 0; i-- {
-		pager.free_page(collected[i]) or { return map_pages_error(err) }
-	}
-	if t.meta_id.is_valid() && pager.is_page_allocated(t.meta_id) {
-		pager.free_page(t.meta_id) or { return map_pages_error(err) }
-	}
-	if t.alt_meta_id.is_valid() && t.alt_meta_id != t.meta_id
-		&& pager.is_page_allocated(t.alt_meta_id) {
-		pager.free_page(t.alt_meta_id) or { return map_pages_error(err) }
+
+	for t.destroy_plan.len > 0 {
+		idx := t.destroy_plan.len - 1
+		fa := t.destroy_plan[idx]
+		if pager.is_page_allocated(fa.pid) && pager.alloc_gen(fa.pid) == fa.alloc_gen {
+			pager.free_page(fa.pid) or { return map_pages_error(err) }
+		}
+		t.destroy_plan.trim(idx)
 	}
 	t.destroy()
 }
@@ -1547,18 +2180,23 @@ pub fn (mut t BPlusTree) destroy_pages(mut pager pages.Pager) ! {
 fn (mut t BPlusTree) upsert_internal(mut pager pages.Pager, key []u8, value []u8, insert_only bool) ! {
 	t.validate_op_pager(&pager)!
 	t.validate_kv(&pager, key, value)!
+	t.validate_fresh_mutation_state(mut pager)!
 	if t.generation == max_u64 {
 		return errors.new_literal(err_budget_exceeded, .limit_exceeded, 'btree generation overflow')
 	}
 	payload_cap := pager.page_size() - pages.page_header_bytes
 	next_gen := t.generation + 1
 
-	mut newly_alloc := []pages.PageId{cap: int(t.tree_height) * 2 + 4}
+	mut newly_alloc := []FencedAlloc{cap: int(t.tree_height) * 2 + 4}
 	mut committed := false
 	mut indeterminate_sync := false
 	defer {
 		if !committed && !indeterminate_sync {
-			rollback_allocated_pages(mut pager, mut newly_alloc)
+			rollback_allocated_pages(mut pager, mut t, mut newly_alloc)
+		} else if !committed && indeterminate_sync {
+			for i in 0 .. newly_alloc.len {
+				t.append_fenced_alloc(newly_alloc[i])
+			}
 		}
 		if newly_alloc.cap > 0 {
 			unsafe { newly_alloc.free() }
@@ -1612,13 +2250,22 @@ fn (mut t BPlusTree) upsert_internal(mut pager pages.Pager, key []u8, value []u8
 		} else {
 			t.generation
 		}
+		prev_slot_meta := BTreeMeta{
+			root_id:         t.root_id
+			alt_meta_id:     t.alt_meta_id
+			primary_meta_id: t.meta_id
+			entry_count:     t.entry_count
+			generation:      prev_slot_gen
+			height:          0
+		}
 		syncs_before := pager.stats().syncs
 		write_meta_page(mut pager, target_meta, new_meta) or {
 			if pager.stats().syncs > syncs_before
-				|| meta_slot_may_have_published(mut pager, target_meta, t.root_id, t.entry_count,
-					prev_slot_gen, 0) {
+				|| meta_slot_may_have_published(mut pager, target_meta, prev_slot_meta) {
 				indeterminate_sync = true
 				t.fenced = true
+				t.has_fenced_pending = true
+				t.fenced_pending_meta = new_meta
 			}
 			return err
 		}
@@ -1626,11 +2273,14 @@ fn (mut t BPlusTree) upsert_internal(mut pager pages.Pager, key []u8, value []u8
 			pager.sync() or {
 				indeterminate_sync = true
 				t.fenced = true
+				t.has_fenced_pending = true
+				t.fenced_pending_meta = new_meta
 				return map_pages_error(err)
 			}
 		}
 		committed = true
 		t.root_id = new_root
+		t.root_alloc_gen = pager.alloc_gen(new_root)
 		t.entry_count = 1
 		t.generation = next_gen
 		t.tree_height = 1
@@ -1641,6 +2291,7 @@ fn (mut t BPlusTree) upsert_internal(mut pager pages.Pager, key []u8, value []u8
 				return err
 			}
 		}
+		t.record_verified_epoch(&pager)
 		return
 	}
 
@@ -1931,13 +2582,22 @@ fn (mut t BPlusTree) upsert_internal(mut pager pages.Pager, key []u8, value []u8
 		generation:      next_gen
 		height:          final_height
 	}
+	prev_meta := BTreeMeta{
+		root_id:         t.root_id
+		alt_meta_id:     t.alt_meta_id
+		primary_meta_id: t.meta_id
+		entry_count:     t.entry_count
+		generation:      t.generation
+		height:          t.tree_height
+	}
 	syncs_before := pager.stats().syncs
 	write_meta_page(mut pager, target_meta, new_meta) or {
 		if pager.stats().syncs > syncs_before
-			|| meta_slot_may_have_published(mut pager, target_meta, t.root_id, t.entry_count,
-				t.generation, t.tree_height) {
+			|| meta_slot_may_have_published(mut pager, target_meta, prev_meta) {
 			indeterminate_sync = true
 			t.fenced = true
+			t.has_fenced_pending = true
+			t.fenced_pending_meta = new_meta
 		}
 		return err
 	}
@@ -1945,13 +2605,16 @@ fn (mut t BPlusTree) upsert_internal(mut pager pages.Pager, key []u8, value []u8
 		pager.sync() or {
 			indeterminate_sync = true
 			t.fenced = true
+			t.has_fenced_pending = true
+			t.fenced_pending_meta = new_meta
 			return map_pages_error(err)
 		}
 	}
 
 	committed = true
-	free_superseded_pages(mut pager, mut to_free)
+	free_superseded_pages(mut pager, mut t, mut to_free)
 	t.root_id = final_root
+	t.root_alloc_gen = pager.alloc_gen(final_root)
 	t.entry_count = new_entry_count
 	t.generation = next_gen
 	t.tree_height = final_height
@@ -1962,6 +2625,7 @@ fn (mut t BPlusTree) upsert_internal(mut pager pages.Pager, key []u8, value []u8
 			return err
 		}
 	}
+	t.record_verified_epoch(&pager)
 }
 
 // insert adds a new unique key/value entry atomically (CoW), failing with err_duplicate_key if present.
@@ -1980,6 +2644,7 @@ pub fn (mut t BPlusTree) remove(mut pager pages.Pager, key []u8) !RemoveResult {
 	if key.len == 0 || key.len > t.cfg.max_key_bytes {
 		return errors.new_literal(err_invalid_key, .invalid_input, 'invalid key length')
 	}
+	t.validate_fresh_mutation_state(mut pager)!
 	if t.tree_height == 0 {
 		return RemoveResult{
 			removed: false
@@ -2045,12 +2710,16 @@ pub fn (mut t BPlusTree) remove(mut pager pages.Pager, key []u8) !RemoveResult {
 	next_gen := t.generation + 1
 	new_entry_count := t.entry_count - 1
 
-	mut newly_alloc := []pages.PageId{cap: int(t.tree_height) + 1}
+	mut newly_alloc := []FencedAlloc{cap: int(t.tree_height) + 1}
 	mut committed := false
 	mut indeterminate_sync := false
 	defer {
 		if !committed && !indeterminate_sync {
-			rollback_allocated_pages(mut pager, mut newly_alloc)
+			rollback_allocated_pages(mut pager, mut t, mut newly_alloc)
+		} else if !committed && indeterminate_sync {
+			for i in 0 .. newly_alloc.len {
+				t.append_fenced_alloc(newly_alloc[i])
+			}
 		}
 		if newly_alloc.cap > 0 {
 			unsafe { newly_alloc.free() }
@@ -2081,13 +2750,22 @@ pub fn (mut t BPlusTree) remove(mut pager pages.Pager, key []u8) !RemoveResult {
 			generation:      next_gen
 			height:          0
 		}
+		prev_meta_empty := BTreeMeta{
+			root_id:         t.root_id
+			alt_meta_id:     t.alt_meta_id
+			primary_meta_id: t.meta_id
+			entry_count:     t.entry_count
+			generation:      t.generation
+			height:          t.tree_height
+		}
 		syncs_before := pager.stats().syncs
 		write_meta_page(mut pager, target_meta, new_meta) or {
 			if pager.stats().syncs > syncs_before
-				|| meta_slot_may_have_published(mut pager, target_meta, t.root_id, t.entry_count,
-					t.generation, t.tree_height) {
+				|| meta_slot_may_have_published(mut pager, target_meta, prev_meta_empty) {
 				indeterminate_sync = true
 				t.fenced = true
+				t.has_fenced_pending = true
+				t.fenced_pending_meta = new_meta
 			}
 			return err
 		}
@@ -2095,12 +2773,15 @@ pub fn (mut t BPlusTree) remove(mut pager pages.Pager, key []u8) !RemoveResult {
 			pager.sync() or {
 				indeterminate_sync = true
 				t.fenced = true
+				t.has_fenced_pending = true
+				t.fenced_pending_meta = new_meta
 				return map_pages_error(err)
 			}
 		}
 		committed = true
-		free_superseded_pages(mut pager, mut to_free)
+		free_superseded_pages(mut pager, mut t, mut to_free)
 		t.root_id = pages.PageId{}
+		t.root_alloc_gen = 0
 		t.entry_count = 0
 		t.generation = next_gen
 		t.tree_height = 0
@@ -2111,6 +2792,7 @@ pub fn (mut t BPlusTree) remove(mut pager pages.Pager, key []u8) !RemoveResult {
 				return err
 			}
 		}
+		t.record_verified_epoch(&pager)
 		return RemoveResult{
 			removed: true
 		}
@@ -2234,13 +2916,22 @@ pub fn (mut t BPlusTree) remove(mut pager pages.Pager, key []u8) !RemoveResult {
 		generation:      next_gen
 		height:          final_height
 	}
+	prev_meta_rem := BTreeMeta{
+		root_id:         t.root_id
+		alt_meta_id:     t.alt_meta_id
+		primary_meta_id: t.meta_id
+		entry_count:     t.entry_count
+		generation:      t.generation
+		height:          t.tree_height
+	}
 	syncs_before := pager.stats().syncs
 	write_meta_page(mut pager, target_meta, new_meta) or {
 		if pager.stats().syncs > syncs_before
-			|| meta_slot_may_have_published(mut pager, target_meta, t.root_id, t.entry_count,
-				t.generation, t.tree_height) {
+			|| meta_slot_may_have_published(mut pager, target_meta, prev_meta_rem) {
 			indeterminate_sync = true
 			t.fenced = true
+			t.has_fenced_pending = true
+			t.fenced_pending_meta = new_meta
 		}
 		return err
 	}
@@ -2248,12 +2939,15 @@ pub fn (mut t BPlusTree) remove(mut pager pages.Pager, key []u8) !RemoveResult {
 		pager.sync() or {
 			indeterminate_sync = true
 			t.fenced = true
+			t.has_fenced_pending = true
+			t.fenced_pending_meta = new_meta
 			return map_pages_error(err)
 		}
 	}
 	committed = true
-	free_superseded_pages(mut pager, mut to_free)
+	free_superseded_pages(mut pager, mut t, mut to_free)
 	t.root_id = up_pid
+	t.root_alloc_gen = pager.alloc_gen(up_pid)
 	t.entry_count = new_entry_count
 	t.generation = next_gen
 	t.tree_height = final_height
@@ -2264,6 +2958,7 @@ pub fn (mut t BPlusTree) remove(mut pager pages.Pager, key []u8) !RemoveResult {
 			return err
 		}
 	}
+	t.record_verified_epoch(&pager)
 	return RemoveResult{
 		removed: true
 	}
@@ -2275,6 +2970,7 @@ pub fn (mut t BPlusTree) get(mut pager pages.Pager, key []u8) !LookupResult {
 	if key.len == 0 || key.len > t.cfg.max_key_bytes {
 		return errors.new_literal(err_invalid_key, .invalid_input, 'invalid key length')
 	}
+	t.validate_fresh_mutation_state(mut pager)!
 	if t.tree_height == 0 {
 		return LookupResult{
 			found:       false
@@ -2352,10 +3048,33 @@ pub fn (mut t BPlusTree) range(mut pager pages.Pager, start RangeBound, end Rang
 		}
 	}
 	mut pbuf := []u8{len: pager.page_size(), cap: pager.page_size()}
+	mut pbuf_moved := false
 	defer {
-		unsafe { pbuf.free() }
+		if !pbuf_moved && pbuf.cap > 0 {
+			unsafe { pbuf.free() }
+		}
 	}
-	meta := read_latest_btree_meta(mut pager, t.meta_id, t.alt_meta_id, mut pbuf)!
+	mut had_fault_before := pager.has_active_fault()
+	mut epoch_before := pager.write_epoch()
+	mut mres := read_latest_btree_meta_with_cert(mut pager, t.meta_id, t.alt_meta_id,
+		false, BTreeMeta{}, mut pbuf)!
+	if had_fault_before && !pager.has_active_fault() {
+		had_fault_before = false
+		epoch_before = pager.write_epoch()
+		mres = read_latest_btree_meta_with_cert(mut pager, t.meta_id, t.alt_meta_id, false,
+			BTreeMeta{}, mut pbuf)!
+	}
+	if mres.slot_fallback && pager.has_active_fault() {
+		return errors.new_literal(err_io_failed, .unavailable, 'cannot trust single-slot metadata fallback while fault is active')
+	}
+	meta := mres.meta
+	if !pager.is_page_allocated(t.meta_id) || !pager.is_page_allocated(meta.alt_meta_id) {
+		return errors.new_literal(err_corrupt_index, .corrupt, 'btree meta page is not allocated')
+	}
+	if meta.generation == t.generation && meta.height > 0 && meta.root_id.is_valid()
+		&& meta.root_id == t.root_id && pager.alloc_gen(t.root_id) != t.root_alloc_gen {
+		return errors.new_literal(err_cursor_invalidated, .conflict, 'btree root page reallocated before range scan')
+	}
 
 	cloned_end := RangeBound{
 		mode: end.mode
@@ -2365,7 +3084,7 @@ pub fn (mut t BPlusTree) range(mut pager pages.Pager, start RangeBound, end Rang
 		return RangeCursor{
 			pager_id:    t.pager_id
 			meta_id:     t.meta_id
-			alt_meta_id: t.alt_meta_id
+			alt_meta_id: meta.alt_meta_id
 			gen_snap:    meta.generation
 			initialized: true
 			end_bound:   cloned_end
@@ -2420,6 +3139,7 @@ pub fn (mut t BPlusTree) range(mut pager pages.Pager, start RangeBound, end Rang
 		inode.destroy()
 		frames << CursorFrame{
 			page_id:   cur_pid
+			alloc_gen: pager.alloc_gen(cur_pid)
 			child_idx: cidx
 			key_count: kcount
 		}
@@ -2472,79 +3192,225 @@ pub fn (mut t BPlusTree) range(mut pager pages.Pager, start RangeBound, end Rang
 		}
 	}
 
+	alt_id := meta.alt_meta_id
+	epoch_after := pager.write_epoch()
+	clean_cert := !had_fault_before && !pager.has_active_fault() && mres.spine_verified
+		&& epoch_after != 0 && epoch_after == epoch_before && pager.is_page_allocated(t.meta_id)
+	verified_epoch := if clean_cert { epoch_after } else { u64(0) }
+	pbuf_moved = true
 	return RangeCursor{
-		pager_id:     t.pager_id
-		meta_id:      t.meta_id
-		alt_meta_id:  t.alt_meta_id
-		gen_snap:     meta.generation
-		tree_height:  meta.height
-		initialized:  true
-		end_bound:    cloned_end
-		frames:       frames
-		leaf_entries: leaf.entries
-		leaf_pos:     pos
-		done:         false
+		pager_id:             t.pager_id
+		meta_id:              t.meta_id
+		alt_meta_id:          alt_id
+		root_id:              meta.root_id
+		entry_count:          meta.entry_count
+		gen_snap:             meta.generation
+		tree_height:          meta.height
+		meta_alloc_gen:       pager.alloc_gen(t.meta_id)
+		alt_alloc_gen:        pager.alloc_gen(alt_id)
+		leaf_page_id:         cur_pid
+		leaf_alloc_gen:       pager.alloc_gen(cur_pid)
+		verified_pager_epoch: verified_epoch
+		spine_certified:      clean_cert
+		initialized:          true
+		end_bound:            cloned_end
+		frames:               frames
+		leaf_entries:         leaf.entries
+		leaf_pos:             pos
+		pbuf:                 pbuf
+		done:                 false
 	}
 }
 
-fn (mut c RangeCursor) advance_to_next_leaf(mut pager pages.Pager, mut pbuf []u8) !bool {
-	for i := c.frames.len - 1; i >= 0; i-- {
-		if c.frames[i].child_idx < c.frames[i].key_count {
-			c.frames[i].child_idx += 1
-			// Truncate deeper frames
-			for c.frames.len > i + 1 {
-				c.frames.delete(c.frames.len - 1)
-			}
-			cur_pid := c.frames[i].page_id
-			ikind, iplen := read_page_payload_into(mut pager, cur_pid, mut pbuf)!
-			mut inode := decode_internal_payload(ikind, pbuf[..iplen])!
-			mut next_pid := inode.children[c.frames[i].child_idx]
-			inode.destroy()
-
-			// Descend leftmost path until leaf
-			for c.frames.len < int(c.tree_height) - 1 {
-				if next_pid == c.meta_id || next_pid == c.alt_meta_id {
-					return errors.new_literal(err_corrupt_index, .corrupt, 'index node references meta page')
-				}
-				for f in c.frames {
-					if f.page_id == next_pid {
-						return errors.new_literal(err_corrupt_index, .corrupt, 'cycle detected in btree pages')
-					}
-				}
-				mkind, mplen := read_page_payload_into(mut pager, next_pid, mut pbuf)!
-				mut mnode := decode_internal_payload(mkind, pbuf[..mplen])!
-				c.frames << CursorFrame{
-					page_id:   next_pid
-					child_idx: 0
-					key_count: mnode.keys.len
-				}
-				next_pid = mnode.children[0]
-				mnode.destroy()
-			}
-			if next_pid == c.meta_id || next_pid == c.alt_meta_id {
-				return errors.new_literal(err_corrupt_index, .corrupt, 'index leaf references meta page')
-			}
-			for f in c.frames {
-				if f.page_id == next_pid {
-					return errors.new_literal(err_corrupt_index, .corrupt, 'cycle detected in btree pages')
-				}
-			}
-
-			lkind, lplen := read_page_payload_into(mut pager, next_pid, mut pbuf)!
-			leaf := decode_leaf_payload(lkind, pbuf[..lplen])!
-
-			for j in 0 .. c.leaf_entries.len {
-				c.leaf_entries[j].destroy()
-			}
-			if c.leaf_entries.cap > 0 {
-				unsafe { c.leaf_entries.free() }
-			}
-			c.leaf_entries = leaf.entries
-			c.leaf_pos = 0
-			return true
+fn (mut c RangeCursor) verify_cursor_meta(mut pager pages.Pager, allow_certified_spine_skip bool) ! {
+	cert := BTreeMeta{
+		root_id:         c.root_id
+		alt_meta_id:     c.alt_meta_id
+		primary_meta_id: c.meta_id
+		entry_count:     c.entry_count
+		generation:      c.gen_snap
+		height:          c.tree_height
+	}
+	use_cert := allow_certified_spine_skip && c.spine_certified
+	had_f := pager.has_active_fault()
+	mut res := read_latest_btree_meta_with_cert(mut pager, c.meta_id, c.alt_meta_id, use_cert,
+		cert, mut c.pbuf) or {
+		c.verified_pager_epoch = 0
+		c.spine_certified = false
+		return err
+	}
+	if had_f && !pager.has_active_fault() {
+		res = read_latest_btree_meta_with_cert(mut pager, c.meta_id, c.alt_meta_id, false,
+			BTreeMeta{}, mut c.pbuf) or {
+			c.verified_pager_epoch = 0
+			c.spine_certified = false
+			return err
 		}
 	}
-	return false
+	if res.slot_fallback && pager.has_active_fault() {
+		c.verified_pager_epoch = 0
+		c.spine_certified = false
+		return errors.new_literal(err_io_failed, .unavailable, 'cannot trust single-slot metadata fallback while fault is active')
+	}
+	meta := res.meta
+	if !pager.is_page_allocated(c.meta_id)
+		|| (c.alt_meta_id.is_valid() && !pager.is_page_allocated(c.alt_meta_id)) {
+		c.verified_pager_epoch = 0
+		c.spine_certified = false
+		return errors.new_literal(err_corrupt_index, .corrupt, 'btree meta page is no longer allocated')
+	}
+	if meta.generation != c.gen_snap {
+		c.verified_pager_epoch = 0
+		c.spine_certified = false
+		return errors.new_literal(err_cursor_invalidated, .conflict, 'tree mutated during range scan')
+	}
+	if pager.alloc_gen(c.meta_id) != c.meta_alloc_gen
+		|| (c.alt_meta_id.is_valid() && pager.alloc_gen(c.alt_meta_id) != c.alt_alloc_gen) {
+		c.verified_pager_epoch = 0
+		c.spine_certified = false
+		return errors.new_literal(err_cursor_invalidated, .conflict, 'tree meta page reallocated during range scan')
+	}
+	if !c.leaf_page_id.is_valid() || !pager.is_page_allocated(c.leaf_page_id) {
+		c.verified_pager_epoch = 0
+		c.spine_certified = false
+		return errors.new_literal(err_corrupt_index, .corrupt, 'cursor leaf page is no longer allocated')
+	}
+	if pager.alloc_gen(c.leaf_page_id) != c.leaf_alloc_gen {
+		c.verified_pager_epoch = 0
+		c.spine_certified = false
+		return errors.new_literal(err_cursor_invalidated, .conflict, 'cursor leaf page reallocated during range scan')
+	}
+	for i in 0 .. c.frames.len {
+		f := c.frames[i]
+		if !pager.is_page_allocated(f.page_id) {
+			c.verified_pager_epoch = 0
+			c.spine_certified = false
+			return errors.new_literal(err_corrupt_index, .corrupt, 'cursor internal frame page is no longer allocated')
+		}
+		if pager.alloc_gen(f.page_id) != f.alloc_gen {
+			c.verified_pager_epoch = 0
+			c.spine_certified = false
+			return errors.new_literal(err_cursor_invalidated, .conflict, 'cursor internal frame page reallocated during range scan')
+		}
+	}
+	if meta.root_id != c.root_id || meta.height != c.tree_height
+		|| meta.entry_count != c.entry_count || meta.alt_meta_id != c.alt_meta_id {
+		c.verified_pager_epoch = 0
+		c.spine_certified = false
+		return errors.new_literal(err_corrupt_index, .corrupt, 'btree meta mutated without advancing generation')
+	}
+	c.spine_certified = res.spine_verified
+}
+
+fn (mut c RangeCursor) advance_to_next_leaf(mut pager pages.Pager) !AdvanceResult {
+	mut pivot := -1
+	for i := c.frames.len - 1; i >= 0; i-- {
+		if c.frames[i].child_idx < c.frames[i].key_count {
+			pivot = i
+			break
+		}
+	}
+	if pivot < 0 {
+		return AdvanceResult{
+			has_more: false
+		}
+	}
+
+	next_child_idx := c.frames[pivot].child_idx + 1
+	cur_pid := c.frames[pivot].page_id
+	if !pager.is_page_allocated(cur_pid) {
+		return errors.new_literal(err_corrupt_index, .corrupt, 'cursor internal frame page is not allocated')
+	}
+	if pager.alloc_gen(cur_pid) != c.frames[pivot].alloc_gen {
+		return errors.new_literal(err_cursor_invalidated, .conflict, 'cursor internal frame page reallocated during range scan')
+	}
+
+	mut next_frames := []CursorFrame{cap: int(c.tree_height)}
+	mut moved_frames := false
+	defer {
+		if !moved_frames && next_frames.cap > 0 {
+			unsafe { next_frames.free() }
+		}
+	}
+	for k in 0 .. pivot {
+		next_frames << c.frames[k]
+	}
+	next_frames << CursorFrame{
+		page_id:   cur_pid
+		alloc_gen: c.frames[pivot].alloc_gen
+		child_idx: next_child_idx
+		key_count: c.frames[pivot].key_count
+	}
+
+	ikind, iplen := read_page_payload_into(mut pager, cur_pid, mut c.pbuf)!
+	mut inode := decode_internal_payload(ikind, c.pbuf[..iplen])!
+	if inode.keys.len != c.frames[pivot].key_count || next_child_idx >= inode.children.len {
+		inode.destroy()
+		return errors.new_literal(err_corrupt_index, .corrupt, 'btree internal node child count mismatch')
+	}
+	mut next_pid := inode.children[next_child_idx]
+	inode.destroy()
+
+	// Descend leftmost path until leaf without mutating c.frames until all reads succeed.
+	for next_frames.len < int(c.tree_height) - 1 {
+		if next_pid == c.meta_id || next_pid == c.alt_meta_id {
+			return errors.new_literal(err_corrupt_index, .corrupt, 'index node references meta page')
+		}
+		for f in next_frames {
+			if f.page_id == next_pid {
+				return errors.new_literal(err_corrupt_index, .corrupt, 'cycle detected in btree pages')
+			}
+		}
+		mkind, mplen := read_page_payload_into(mut pager, next_pid, mut c.pbuf)!
+		mut mnode := decode_internal_payload(mkind, c.pbuf[..mplen])!
+		next_frames << CursorFrame{
+			page_id:   next_pid
+			alloc_gen: pager.alloc_gen(next_pid)
+			child_idx: 0
+			key_count: mnode.keys.len
+		}
+		next_pid = mnode.children[0]
+		mnode.destroy()
+	}
+	if next_pid == c.meta_id || next_pid == c.alt_meta_id {
+		return errors.new_literal(err_corrupt_index, .corrupt, 'index leaf references meta page')
+	}
+	if next_pid == c.leaf_page_id {
+		return errors.new_literal(err_corrupt_index, .corrupt, 'duplicate btree leaf reference')
+	}
+	for f in next_frames {
+		if f.page_id == next_pid {
+			return errors.new_literal(err_corrupt_index, .corrupt, 'cycle detected in btree pages')
+		}
+	}
+
+	lkind, lplen := read_page_payload_into(mut pager, next_pid, mut c.pbuf)!
+	mut leaf := decode_leaf_payload(lkind, c.pbuf[..lplen])!
+	if c.leaf_entries.len > 0 && leaf.entries.len > 0
+		&& compare_bytes_lex(c.leaf_entries[c.leaf_entries.len - 1].key, leaf.entries[0].key) >= 0 {
+		leaf.destroy()
+		return errors.new_literal(err_corrupt_index, .corrupt, 'btree leaf keys out of order across leaves')
+	}
+	leaf_agen := pager.alloc_gen(next_pid)
+
+	if c.frames.cap > 0 {
+		unsafe { c.frames.free() }
+	}
+	c.frames = next_frames
+	moved_frames = true
+	for j in 0 .. c.leaf_entries.len {
+		c.leaf_entries[j].destroy()
+	}
+	if c.leaf_entries.cap > 0 {
+		unsafe { c.leaf_entries.free() }
+	}
+	c.leaf_entries = leaf.entries
+	c.leaf_pos = 0
+	c.leaf_page_id = next_pid
+	c.leaf_alloc_gen = leaf_agen
+	return AdvanceResult{
+		has_more: true
+	}
 }
 
 // next reads the next entry from pager, returning (IndexEntry{}, false) strictly at clean end.
@@ -2560,18 +3426,42 @@ pub fn (mut c RangeCursor) next(mut pager pages.Pager) !(IndexEntry, bool) {
 		return IndexEntry{}, false
 	}
 
-	mut pbuf := []u8{len: pager.page_size(), cap: pager.page_size()}
-	defer {
-		unsafe { pbuf.free() }
-	}
-	meta := read_latest_btree_meta(mut pager, c.meta_id, c.alt_meta_id, mut pbuf)!
-	if meta.generation != c.gen_snap {
-		return errors.new_literal(err_cursor_invalidated, .conflict, 'tree mutated during range scan')
+	cur_epoch := pager.write_epoch()
+	had_fault_before := pager.has_active_fault()
+	can_use_cache := cur_epoch != 0 && cur_epoch == c.verified_pager_epoch && !had_fault_before
+		&& c.spine_certified && pager.is_page_allocated(c.meta_id)
+		&& (!c.alt_meta_id.is_valid() || pager.is_page_allocated(c.alt_meta_id))
+		&& pager.alloc_gen(c.meta_id) == c.meta_alloc_gen
+		&& (!c.alt_meta_id.is_valid() || pager.alloc_gen(c.alt_meta_id) == c.alt_alloc_gen)
+	mut meta_checked := false
+	if !can_use_cache {
+		c.verify_cursor_meta(mut pager, false)!
+		meta_checked = true
+		epoch_after := pager.write_epoch()
+		if !had_fault_before && !pager.has_active_fault() && c.spine_certified && epoch_after != 0
+			&& epoch_after == cur_epoch && pager.is_page_allocated(c.meta_id) {
+			c.verified_pager_epoch = epoch_after
+		} else {
+			c.verified_pager_epoch = 0
+			c.spine_certified = false
+		}
 	}
 
 	for c.leaf_pos >= c.leaf_entries.len {
-		has_more := c.advance_to_next_leaf(mut pager, mut pbuf)!
-		if !has_more {
+		if !meta_checked && pager.is_file_backed() {
+			file_epoch_before := pager.write_epoch()
+			file_had_fault := pager.has_active_fault()
+			c.verify_cursor_meta(mut pager, true)!
+			meta_checked = true
+			file_epoch_after := pager.write_epoch()
+			if file_had_fault || pager.has_active_fault() || !c.spine_certified
+				|| file_epoch_after == 0 || file_epoch_after != file_epoch_before {
+				c.verified_pager_epoch = 0
+				c.spine_certified = false
+			}
+		}
+		adv := c.advance_to_next_leaf(mut pager)!
+		if !adv.has_more {
 			c.done = true
 			return IndexEntry{}, false
 		}
@@ -2605,6 +3495,10 @@ pub fn (mut c RangeCursor) destroy() {
 	}
 	c.initialized = false
 	c.done = true
+	c.verified_pager_epoch = 0
+	c.spine_certified = false
+	c.leaf_page_id = pages.PageId{}
+	c.leaf_alloc_gen = 0
 	if c.end_bound.key.cap > 0 {
 		unsafe { c.end_bound.key.free() }
 	}
@@ -2620,4 +3514,8 @@ pub fn (mut c RangeCursor) destroy() {
 		unsafe { c.leaf_entries.free() }
 	}
 	c.leaf_entries = []LeafEntry{}
+	if c.pbuf.cap > 0 {
+		unsafe { c.pbuf.free() }
+	}
+	c.pbuf = []u8{}
 }

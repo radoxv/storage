@@ -187,21 +187,32 @@ pub fn (c BPlusTreeConfig) validate() ! {
 }
 
 // RangeCursor is a lazy, fallible ordered cursor walking BPlusTree leaf pages on demand.
-// Checks tree generation on every step (fails err_cursor_invalidated if tree mutated).
+// Immediately detects any in-process Pager write, allocation, free, fault, or close on the
+// next step via Pager.write_epoch() and per-page alloc_gen checks; on file-backed pagers,
+// also re-verifies both on-disk metadata slots at every leaf page transition.
 // Single owner; call destroy() idempotently under -gc none.
 pub struct RangeCursor {
 mut:
-	pager_id     u64
-	meta_id      pages.PageId
-	alt_meta_id  pages.PageId
-	gen_snap     u64
-	tree_height  u32
-	initialized  bool
-	end_bound    RangeBound
-	frames       []CursorFrame
-	leaf_entries []LeafEntry
-	leaf_pos     int
-	done         bool
+	pager_id             u64
+	meta_id              pages.PageId
+	alt_meta_id          pages.PageId
+	root_id              pages.PageId
+	entry_count          u64
+	gen_snap             u64
+	tree_height          u32
+	meta_alloc_gen       u64
+	alt_alloc_gen        u64
+	leaf_page_id         pages.PageId
+	leaf_alloc_gen       u64
+	verified_pager_epoch u64
+	spine_certified      bool
+	initialized          bool
+	end_bound            RangeBound
+	frames               []CursorFrame
+	leaf_entries         []LeafEntry
+	leaf_pos             int
+	pbuf                 []u8
+	done                 bool
 }
 
 // BPlusTree is a copy-on-write page-backed persistent ordered index over a storage.pages.Pager.
@@ -209,16 +220,25 @@ mut:
 // Single owner; call destroy() idempotently under -gc none.
 pub struct BPlusTree {
 mut:
-	pager_id    u64
-	meta_id     pages.PageId
-	alt_meta_id pages.PageId
-	cfg         BPlusTreeConfig
-	entry_count u64
-	tree_height u32
-	root_id     pages.PageId
-	generation  u64
-	fenced      bool
-	initialized bool
+	pager_id             u64
+	meta_id              pages.PageId
+	alt_meta_id          pages.PageId
+	meta_alloc_gen       u64
+	alt_alloc_gen        u64
+	root_alloc_gen       u64
+	verified_pager_epoch u64
+	cfg                  BPlusTreeConfig
+	entry_count          u64
+	tree_height          u32
+	root_id              pages.PageId
+	generation           u64
+	fenced               bool
+	has_fenced_pending   bool
+	fenced_pending_meta  BTreeMeta
+	destroying           bool
+	fenced_allocs        []FencedAlloc
+	destroy_plan         []FencedAlloc
+	initialized          bool
 }
 
 // meta_page_id returns the PageId of this tree's persistent superblock/meta page.
@@ -250,7 +270,22 @@ pub fn (t &BPlusTree) root_page_id() pages.PageId {
 pub fn (mut t BPlusTree) destroy() {
 	t.initialized = false
 	t.fenced = false
+	t.has_fenced_pending = false
+	t.fenced_pending_meta = BTreeMeta{}
+	t.destroying = false
+	if t.fenced_allocs.cap > 0 {
+		unsafe { t.fenced_allocs.free() }
+	}
+	t.fenced_allocs = []FencedAlloc{}
+	if t.destroy_plan.cap > 0 {
+		unsafe { t.destroy_plan.free() }
+	}
+	t.destroy_plan = []FencedAlloc{}
 	t.alt_meta_id = pages.PageId{}
+	t.meta_alloc_gen = 0
+	t.alt_alloc_gen = 0
+	t.root_alloc_gen = 0
+	t.verified_pager_epoch = 0
 	t.entry_count = 0
 	t.tree_height = 0
 	t.root_id = pages.PageId{}

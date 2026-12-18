@@ -3047,6 +3047,21 @@ fn test_btree_rejects_forged_meta_height_self_ref_and_internal_cycles() ! {
 	assert pg.page_count() == pages_before_dup
 	assert pg.is_page_allocated(p4)
 	assert pg.is_page_allocated(p3)
+	// Duplicate sibling leaf pointer [p4, p4] must also fail closed during RangeCursor scan!
+	mut cur_dup := bt_dup.range(mut pg, unbounded_bound(), unbounded_bound())!
+	defer {
+		cur_dup.destroy()
+	}
+	mut edup0, okdup0 := cur_dup.next(mut pg)!
+	assert okdup0
+	edup0.destroy()
+	if mut edup1, _ := cur_dup.next(mut pg) {
+		edup1.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_index
+		errors.destroy_error(err)
+	}
 
 	// 6. Implicit pager sync failure during write_meta_page under .fsync_data must NOT roll back
 	// the newly allocated root leaf page that the already-written meta page points to!
@@ -3575,4 +3590,2823 @@ fn test_manifest_and_lsst_reject_forged_flags_zero_ids_seq_overflow_and_next_tid
 	}
 	assert lsm_lim.run_count() == 0
 	assert lsm_lim.manifest.current_version() == ver_before
+}
+
+fn make_seq_key4(i int) []u8 {
+	mut k := []u8{len: 4, cap: 4}
+	k[0] = `k`
+	k[1] = u8(`0` + ((i / 100) % 10))
+	k[2] = u8(`0` + ((i / 10) % 10))
+	k[3] = u8(`0` + (i % 10))
+	return k
+}
+
+fn make_seq_val48(i int) []u8 {
+	mut v := []u8{len: 48, cap: 48}
+	for j in 0 .. 48 {
+		v[j] = u8(`a` + ((i + j) % 26))
+	}
+	return v
+}
+
+fn test_btree_range_cursor_cached_meta_fail_closed_and_read_amortization() ! {
+	cfg := BPlusTreeConfig{
+		max_key_bytes:   64
+		max_value_bytes: 128
+		max_entries:     500
+	}
+
+	// 1. Read amortization on height >= 3 tree (200 keys with 48B values on 512B pages):
+	//    must yield all keys in exact order with O(1) amortized reads (strictly < N).
+	mut pg := make_mem_pager(512, 256)!
+	defer {
+		pg.destroy()
+	}
+	mut bt := create_bplus_tree(mut pg, cfg)!
+	defer {
+		bt.destroy()
+	}
+	n := 200
+	for i in 0 .. n {
+		k := make_seq_key4(i)
+		v := make_seq_val48(i)
+		bt.insert(mut pg, k, v)!
+		unsafe {
+			k.free()
+			v.free()
+		}
+	}
+	assert bt.height() >= 3
+
+	reads_before := pg.stats().reads
+	mut cur := bt.range(mut pg, unbounded_bound(), unbounded_bound())!
+	mut seen := 0
+	for {
+		mut e, ok := cur.next(mut pg)!
+		if !ok {
+			break
+		}
+		ek := make_seq_key4(seen)
+		ev := make_seq_val48(seen)
+		assert pages.equal_bytes(e.key_view(), ek)
+		assert pages.equal_bytes(e.value_view(), ev)
+		unsafe {
+			ek.free()
+			ev.free()
+		}
+		e.destroy()
+		seen++
+	}
+	cur.destroy()
+	reads_after := pg.stats().reads
+	assert seen == n
+	assert reads_after - reads_before < u64(n)
+
+	// 2. Mid-leaf mutation via same handle AND via a second open_bplus_tree handle
+	//    must fail closed IMMEDIATELY with err_cursor_invalidated (and stay invalidated on retry).
+	mut cur_mut := bt.range(mut pg, unbounded_bound(), unbounded_bound())!
+	defer {
+		cur_mut.destroy()
+	}
+	mut e0, ok0 := cur_mut.next(mut pg)!
+	assert ok0
+	e0.destroy()
+
+	mut bt_other := open_bplus_tree(mut pg, bt.meta_page_id(), cfg)!
+	defer {
+		bt_other.destroy()
+	}
+	k_mut := bytes_of('k999')
+	v_mut := bytes_of('mutated_via_other_handle')
+	defer {
+		unsafe {
+			k_mut.free()
+			v_mut.free()
+		}
+	}
+	bt_other.put(mut pg, k_mut, v_mut)!
+
+	if mut bad_e, _ := cur_mut.next(mut pg) {
+		bad_e.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_cursor_invalidated
+		errors.destroy_error(err)
+	}
+	// Retry after failure must remain fail-closed (never cache failed check).
+	if mut bad_e2, _ := cur_mut.next(mut pg) {
+		bad_e2.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_cursor_invalidated
+		errors.destroy_error(err)
+	}
+
+	// 3. Sibling BPlusTree mutation on shared Pager invalidates cache, re-verifies full spine,
+	//    re-arms cache, and finishes scanning bt1 cleanly with exact parity.
+	mut bt_sib := create_bplus_tree(mut pg, cfg)!
+	defer {
+		bt_sib.destroy()
+	}
+	mut bt_sync_cur := open_bplus_tree(mut pg, bt.meta_page_id(), cfg)!
+	defer {
+		bt_sync_cur.destroy()
+	}
+	mut cur_sib := bt_sync_cur.range(mut pg, unbounded_bound(), unbounded_bound())!
+	defer {
+		cur_sib.destroy()
+	}
+	mut e_sib0, ok_sib0 := cur_sib.next(mut pg)!
+	assert ok_sib0
+	e_sib0.destroy()
+	bt_sib.insert(mut pg, k_mut, v_mut)!
+	mut sib_rem := 0
+	for {
+		mut e_rem, ok_rem := cur_sib.next(mut pg)!
+		if !ok_rem {
+			break
+		}
+		e_rem.destroy()
+		sib_rem++
+	}
+	assert sib_rem == n
+
+	// 4. Mid-leaf Pager.set_fault(.io_read_error and sticky .corrupt_byte) triggers immediately.
+	mut cur_flt := bt_sync_cur.range(mut pg, unbounded_bound(), unbounded_bound())!
+	defer {
+		cur_flt.destroy()
+	}
+	mut ef0, okf0 := cur_flt.next(mut pg)!
+	assert okf0
+	ef0.destroy()
+
+	pg.set_fault(pages.FaultSpec{
+		kind:      .io_read_error
+		lifetime:  .one_shot
+		after_ops: 1
+	})!
+	if mut ef1, _ := cur_flt.next(mut pg) {
+		ef1.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_io_failed
+		errors.destroy_error(err)
+	}
+	pg.clear_fault()
+
+	pg.set_fault(pages.FaultSpec{
+		kind:           .corrupt_byte
+		lifetime:       .sticky
+		after_ops:      1
+		corrupt_offset: 32
+		corrupt_mask:   0xff
+	})!
+	if mut ef2, _ := cur_flt.next(mut pg) {
+		ef2.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_index
+		errors.destroy_error(err)
+	}
+	pg.clear_fault()
+	// After clearing transient read fault, cursor can still make forward progress.
+	mut ef3, okf3 := cur_flt.next(mut pg)!
+	assert okf3
+	ef3.destroy()
+
+	// 5. Mid-leaf destroy_pages AND ABA reallocation (same meta_id/alt_meta_id + same generation).
+	mut pg_aba := make_mem_pager(512, 32)!
+	defer {
+		pg_aba.destroy()
+	}
+	mut bt_a := create_bplus_tree(mut pg_aba, cfg)!
+	ka1 := bytes_of('a1')
+	ka2 := bytes_of('a2')
+	kb1 := bytes_of('b1')
+	kb2 := bytes_of('b2')
+	va := bytes_of('val_a')
+	vb := bytes_of('val_b')
+	defer {
+		unsafe {
+			ka1.free()
+			ka2.free()
+			kb1.free()
+			kb2.free()
+			va.free()
+			vb.free()
+		}
+	}
+	bt_a.insert(mut pg_aba, ka1, va)!
+	bt_a.insert(mut pg_aba, ka2, va)!
+	orig_meta := bt_a.meta_page_id()
+	orig_gen := bt_a.generation()
+
+	mut cur_des := bt_a.range(mut pg_aba, unbounded_bound(), unbounded_bound())!
+	defer {
+		cur_des.destroy()
+	}
+	mut ed0, okd0 := cur_des.next(mut pg_aba)!
+	assert okd0
+	ed0.destroy()
+
+	mut cur_aba := bt_a.range(mut pg_aba, unbounded_bound(), unbounded_bound())!
+	defer {
+		cur_aba.destroy()
+	}
+	mut ea0, oka0 := cur_aba.next(mut pg_aba)!
+	assert oka0
+	ea0.destroy()
+
+	bt_a.destroy_pages(mut pg_aba)!
+	// Freed meta pages -> err_corrupt_index.
+	if mut ed1, _ := cur_des.next(mut pg_aba) {
+		ed1.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_index
+		errors.destroy_error(err)
+	}
+
+	// Reallocate identical meta slots and advance to identical generation -> ABA caught via alloc_gen!
+	mut bt_b := create_bplus_tree(mut pg_aba, cfg)!
+	defer {
+		bt_b.destroy()
+	}
+	bt_b.insert(mut pg_aba, kb1, vb)!
+	bt_b.insert(mut pg_aba, kb2, vb)!
+	assert bt_b.meta_page_id() == orig_meta
+	assert bt_b.generation() == orig_gen
+	if mut ea1, _ := cur_aba.next(mut pg_aba) {
+		ea1.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_cursor_invalidated
+		errors.destroy_error(err)
+	}
+
+	// 6. Mid-leaf direct Pager.write_page forgery (same generation, altered entry_count)
+	//    and mid-leaf Pager.close() fail closed immediately.
+	mut cur_fg := bt_b.range(mut pg_aba, unbounded_bound(), unbounded_bound())!
+	defer {
+		cur_fg.destroy()
+	}
+	mut efg0, okfg0 := cur_fg.next(mut pg_aba)!
+	assert okfg0
+	efg0.destroy()
+
+	forged := BTreeMeta{
+		root_id:         bt_b.root_page_id()
+		alt_meta_id:     bt_b.alt_meta_id
+		primary_meta_id: bt_b.meta_id
+		entry_count:     bt_b.len() + 1
+		generation:      bt_b.generation()
+		height:          bt_b.height()
+	}
+	write_meta_page(mut pg_aba, bt_b.meta_id, forged)!
+	write_meta_page(mut pg_aba, bt_b.alt_meta_id, forged)!
+	if mut efg1, _ := cur_fg.next(mut pg_aba) {
+		efg1.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_index
+		errors.destroy_error(err)
+	}
+
+	mut pg_cl := make_mem_pager(512, 16)!
+	defer {
+		pg_cl.destroy()
+	}
+	mut bt_cl := create_bplus_tree(mut pg_cl, cfg)!
+	defer {
+		bt_cl.destroy()
+	}
+	bt_cl.insert(mut pg_cl, ka1, va)!
+	bt_cl.insert(mut pg_cl, ka2, va)!
+	mut cur_cl := bt_cl.range(mut pg_cl, unbounded_bound(), unbounded_bound())!
+	defer {
+		cur_cl.destroy()
+	}
+	mut ecl0, okcl0 := cur_cl.next(mut pg_cl)!
+	assert okcl0
+	ecl0.destroy()
+	pg_cl.close()!
+	if mut ecl1, _ := cur_cl.next(mut pg_cl) {
+		ecl1.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_closed
+		errors.destroy_error(err)
+	}
+
+	// 7. Mid-scan .none_checksum torn-split 80B (rejected -> fallback intact) and 84B (published -> invalidated).
+	mut pg_ts := pages.open_memory(pages.PagerConfig{
+		page_size:    512
+		max_pages:    32
+		durability:   .memory_only
+		checksum:     .none_checksum
+		zero_on_free: true
+	})!
+	defer {
+		pg_ts.destroy()
+	}
+	ts_cfg := BPlusTreeConfig{
+		max_key_bytes:   300
+		max_value_bytes: 32
+		max_entries:     64
+	}
+	mut bt_ts := create_bplus_tree(mut pg_ts, ts_cfg)!
+	defer {
+		bt_ts.destroy()
+	}
+	mut tk1 := []u8{len: 240, cap: 240, init: u8(`a`)}
+	mut tk2 := []u8{len: 240, cap: 240, init: u8(`b`)}
+	mut tk3 := []u8{len: 240, cap: 240, init: u8(`c`)}
+	tsv := [u8(`1`)]
+	defer {
+		unsafe {
+			tk1.free()
+			tk2.free()
+			tk3.free()
+			tsv.free()
+		}
+	}
+	bt_ts.put(mut pg_ts, tk1, tsv)!
+	bt_ts.put(mut pg_ts, tk2, tsv)!
+	assert bt_ts.height() == 2
+
+	mut cur_ts80 := bt_ts.range(mut pg_ts, unbounded_bound(), unbounded_bound())!
+	defer {
+		cur_ts80.destroy()
+	}
+	mut ets0, okts0 := cur_ts80.next(mut pg_ts)!
+	assert okts0 && pages.equal_bytes(ets0.key_view(), tk1)
+	ets0.destroy()
+
+	// 80B torn write during height-2 -> height-3 root split leaves torn slot; cursor must reject
+	// torn slot via spine check, fall back to intact gen, and yield tk2 cleanly.
+	pg_ts.set_fault(pages.FaultSpec{
+		kind:       .torn_write
+		lifetime:   .one_shot
+		after_ops:  11
+		torn_bytes: 80
+	})!
+	if _ := bt_ts.put(mut pg_ts, tk3, tsv) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_io_failed
+		errors.destroy_error(err)
+	}
+	pg_ts.clear_fault()
+	mut ets1, okts1 := cur_ts80.next(mut pg_ts)!
+	assert okts1 && pages.equal_bytes(ets1.key_view(), tk2)
+	ets1.destroy()
+	mut ets2, okts2 := cur_ts80.next(mut pg_ts)!
+	assert !okts2
+	ets2.destroy()
+
+	// 84B late torn write publishes new gen validly and fences bt_ts; active cursor MUST see err_cursor_invalidated!
+	mut cur_ts84 := bt_ts.range(mut pg_ts, unbounded_bound(), unbounded_bound())!
+	defer {
+		cur_ts84.destroy()
+	}
+	mut e84_0, ok84_0 := cur_ts84.next(mut pg_ts)!
+	assert ok84_0
+	e84_0.destroy()
+	pg_ts.set_fault(pages.FaultSpec{
+		kind:       .torn_write
+		lifetime:   .one_shot
+		after_ops:  11
+		torn_bytes: 84
+	})!
+	if _ := bt_ts.put(mut pg_ts, tk3, tsv) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_io_failed
+		errors.destroy_error(err)
+	}
+	pg_ts.clear_fault()
+	if mut e84_1, _ := cur_ts84.next(mut pg_ts) {
+		e84_1.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_cursor_invalidated
+		errors.destroy_error(err)
+	}
+
+	// 8. File-backed Pager: clean amortized read bound, exact first-leaf-boundary detection of
+	//    external CoW publication (including pages outside local free_map), external meta
+	//    corruption, and broken-spine newer slot fallback.
+	tmp_dir := '.build/test_idx_cur_file_${os.getpid()}'
+	idx_ensure_dir(tmp_dir)!
+	fpath := join_path_owned(tmp_dir, 'btree.pages')
+	defer {
+		idx_remove_file(fpath)
+		unsafe { fpath.free() }
+		os.rmdir(tmp_dir) or { errors.destroy_error(err) }
+		unsafe { tmp_dir.free() }
+	}
+	fcfg := pages.PagerConfig{
+		page_size:    512
+		max_pages:    128
+		durability:   .buffered_write
+		checksum:     .crc32c
+		zero_on_free: true
+	}
+	mut fpg := pages.open_file(fpath, fcfg)!
+	defer {
+		fpg.destroy()
+	}
+	mut fbt := create_bplus_tree(mut fpg, cfg)!
+	defer {
+		fbt.destroy()
+	}
+	fn_count := 40
+	for i in 0 .. fn_count {
+		k := make_seq_key4(i)
+		v := make_seq_val48(i)
+		fbt.insert(mut fpg, k, v)!
+		unsafe {
+			k.free()
+			v.free()
+		}
+	}
+	assert fbt.height() >= 2
+
+	// 8a-0. Clean file-backed full ordered scan: assert amortized read bound (< 3 * N).
+	f_reads_before := fpg.stats().reads
+	mut fcur_clean := fbt.range(mut fpg, unbounded_bound(), unbounded_bound())!
+	mut f_seen := 0
+	for {
+		mut fe, okfe := fcur_clean.next(mut fpg)!
+		if !okfe {
+			break
+		}
+		ek := make_seq_key4(f_seen)
+		ev := make_seq_val48(f_seen)
+		assert pages.equal_bytes(fe.key_view(), ek)
+		assert pages.equal_bytes(fe.value_view(), ev)
+		unsafe {
+			ek.free()
+			ev.free()
+		}
+		fe.destroy()
+		f_seen++
+	}
+	fcur_clean.destroy()
+	f_reads_after := fpg.stats().reads
+	assert f_seen == fn_count
+	assert f_reads_after - f_reads_before < u64(fn_count * 3)
+
+	// 8a-1. File-backed broken-spine newer alt slot on disk (height=1 pointing to internal root):
+	//       cursor rejects broken slot and finishes full ordered scan on certified primary slot.
+	mut fcur_torn_alt := fbt.range(mut fpg, unbounded_bound(), unbounded_bound())!
+	defer {
+		fcur_torn_alt.destroy()
+	}
+	mut fta0, okfta0 := fcur_torn_alt.next(mut fpg)!
+	assert okfta0
+	fta0.destroy()
+
+	mut fpg_torn_alt := pages.open_file(fpath, fcfg)!
+	broken_alt := BTreeMeta{
+		root_id:         fbt.root_page_id()
+		alt_meta_id:     fbt.alt_meta_id
+		primary_meta_id: fbt.meta_id
+		entry_count:     fbt.len() + 1
+		generation:      fbt.generation() + 1
+		height:          1
+	}
+	write_meta_page(mut fpg_torn_alt, fbt.alt_meta_id, broken_alt)!
+	fpg_torn_alt.close()!
+	fpg_torn_alt.destroy()
+
+	mut fta_rem := 0
+	for {
+		mut fe, okfe := fcur_torn_alt.next(mut fpg)!
+		if !okfe {
+			break
+		}
+		fe.destroy()
+		fta_rem++
+	}
+	assert fta_rem == fn_count - 1
+
+	// Restore alt_meta_id mirror cleanly before next subcase.
+	mut fpg_heal := pages.open_file(fpath, fcfg)!
+	orig_fmeta := BTreeMeta{
+		root_id:         fbt.root_page_id()
+		alt_meta_id:     fbt.alt_meta_id
+		primary_meta_id: fbt.meta_id
+		entry_count:     fbt.len()
+		generation:      fbt.generation()
+		height:          fbt.height()
+	}
+	write_meta_page(mut fpg_heal, fbt.alt_meta_id, orig_fmeta)!
+	fpg_heal.close()!
+	fpg_heal.destroy()
+
+	// 8a-2. External real CoW publication via a second Pager (allocating NEW CoW pages outside
+	//       fpg's local free_map, updating ONLY alt_meta_id while primary still matches cert) ->
+	//       MUST fail closed at the EXACT first leaf transition with err_cursor_invalidated!
+	mut fcur_ext := fbt.range(mut fpg, unbounded_bound(), unbounded_bound())!
+	defer {
+		fcur_ext.destroy()
+	}
+	leaf0_len := fcur_ext.leaf_entries.len
+	assert leaf0_len >= 2
+	mut fe0, okfe0 := fcur_ext.next(mut fpg)!
+	assert okfe0
+	fe0.destroy()
+
+	mut fpg_ext := pages.open_file(fpath, fcfg)!
+	mut fbt_ext := open_bplus_tree(mut fpg_ext, fbt.meta_page_id(), cfg)!
+	fbt_ext.put(mut fpg_ext, k_mut, v_mut)!
+	// Restore primary slot to old certified meta so ONLY alt slot carries the unallocated new root!
+	write_meta_page(mut fpg_ext, fbt.meta_id, orig_fmeta)!
+	fbt_ext.destroy()
+	fpg_ext.close()!
+	fpg_ext.destroy()
+
+	// Drain remaining in-leaf entries of leaf 0 (exact count: leaf0_len - 1).
+	for _ in 1 .. leaf0_len {
+		mut fe, okfe := fcur_ext.next(mut fpg)!
+		assert okfe
+		fe.destroy()
+	}
+	// Very first leaf transition MUST fail closed immediately with err_cursor_invalidated!
+	if mut fe_bad, _ := fcur_ext.next(mut fpg) {
+		fe_bad.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_cursor_invalidated
+		errors.destroy_error(err)
+	}
+
+	// 8a-3. Same external unallocated single-slot CoW publication with an in-process epoch bump
+	//       (pg.clear_fault()) right before the leaf boundary -> slow path MUST ALSO fail closed
+	//       with err_cursor_invalidated instead of skipping fail_on_unallocated_newer!
+	mut fpg_m1 := pages.open_file(fpath, fcfg)!
+	defer {
+		fpg_m1.destroy()
+	}
+	// Restore file cleanly to fbt's committed state first by copying from fbt_ext's current tree.
+	mut fbt_m1 := open_bplus_tree(mut fpg_m1, fbt.meta_page_id(), cfg)!
+	defer {
+		fbt_m1.destroy()
+	}
+	orig_m1_meta := BTreeMeta{
+		root_id:         fbt_m1.root_page_id()
+		alt_meta_id:     fbt_m1.alt_meta_id
+		primary_meta_id: fbt_m1.meta_id
+		entry_count:     fbt_m1.len()
+		generation:      fbt_m1.generation()
+		height:          fbt_m1.height()
+	}
+	write_meta_page(mut fpg_m1, fbt_m1.meta_id, orig_m1_meta)!
+	write_meta_page(mut fpg_m1, fbt_m1.alt_meta_id, orig_m1_meta)!
+	mut fcur_m1 := fbt_m1.range(mut fpg_m1, unbounded_bound(), unbounded_bound())!
+	defer {
+		fcur_m1.destroy()
+	}
+	m1_leaf0_len := fcur_m1.leaf_entries.len
+	assert m1_leaf0_len >= 2
+	for _ in 0 .. m1_leaf0_len {
+		mut fm, okfm := fcur_m1.next(mut fpg_m1)!
+		assert okfm
+		fm.destroy()
+	}
+	k_m1_ext := bytes_of('zzzz')
+	defer {
+		unsafe { k_m1_ext.free() }
+	}
+	mut fpg_m1_ext := pages.open_file(fpath, fcfg)!
+	mut fbt_m1_ext := open_bplus_tree(mut fpg_m1_ext, fbt_m1.meta_page_id(), cfg)!
+	fbt_m1_ext.put(mut fpg_m1_ext, k_m1_ext, v_mut)!
+	write_meta_page(mut fpg_m1_ext, fbt_m1.meta_id, orig_m1_meta)!
+	fbt_m1_ext.destroy()
+	fpg_m1_ext.close()!
+	fpg_m1_ext.destroy()
+	// Bump write_epoch on fpg_m1 so next() takes the slow path right at the leaf boundary!
+	fpg_m1.clear_fault()
+	if mut fm_bad, _ := fcur_m1.next(mut fpg_m1) {
+		fm_bad.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_cursor_invalidated
+		errors.destroy_error(err)
+	}
+
+	// 8a-4 (H1 symmetric + L1 certified path): External unallocated CoW root in PRIMARY slot A
+	//       while alt slot B retains old certified meta:
+	//       (a) WITHOUT epoch bump (certified slot-B path at first leaf transition) MUST fail
+	//           closed with err_cursor_invalidated!
+	//       (b) WITH epoch bump (non-certified slot-B slow path) MUST ALSO fail closed!
+	mut fpg_h1c := pages.open_file(fpath, fcfg)!
+	defer {
+		fpg_h1c.destroy()
+	}
+	mut fbt_h1c := open_bplus_tree(mut fpg_h1c, fbt.meta_page_id(), cfg)!
+	defer {
+		fbt_h1c.destroy()
+	}
+	orig_h1c_meta := BTreeMeta{
+		root_id:         fbt_h1c.root_page_id()
+		alt_meta_id:     fbt_h1c.alt_meta_id
+		primary_meta_id: fbt_h1c.meta_id
+		entry_count:     fbt_h1c.len()
+		generation:      fbt_h1c.generation()
+		height:          fbt_h1c.height()
+	}
+	write_meta_page(mut fpg_h1c, fbt_h1c.meta_id, orig_h1c_meta)!
+	write_meta_page(mut fpg_h1c, fbt_h1c.alt_meta_id, orig_h1c_meta)!
+	mut fcur_h1c := fbt_h1c.range(mut fpg_h1c, unbounded_bound(), unbounded_bound())!
+	defer {
+		fcur_h1c.destroy()
+	}
+	h1c_leaf0_len := fcur_h1c.leaf_entries.len
+	assert h1c_leaf0_len >= 2
+	for _ in 0 .. h1c_leaf0_len {
+		mut fh, okfh := fcur_h1c.next(mut fpg_h1c)!
+		assert okfh
+		fh.destroy()
+	}
+	k_h1c_ext := bytes_of('zzzx')
+	defer {
+		unsafe { k_h1c_ext.free() }
+	}
+	mut fpg_h1c_ext := pages.open_file(fpath, fcfg)!
+	mut fbt_h1c_ext := open_bplus_tree(mut fpg_h1c_ext, fbt_h1c.meta_page_id(), cfg)!
+	fbt_h1c_ext.put(mut fpg_h1c_ext, k_h1c_ext, v_mut)!
+	write_meta_page(mut fpg_h1c_ext, fbt_h1c.alt_meta_id, orig_h1c_meta)!
+	fbt_h1c_ext.destroy()
+	fpg_h1c_ext.close()!
+	fpg_h1c_ext.destroy()
+	// No epoch bump on fpg_h1c -> hits certified slot B guard at leaf boundary!
+	if mut fh1c_bad, _ := fcur_h1c.next(mut fpg_h1c) {
+		fh1c_bad.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_cursor_invalidated
+		errors.destroy_error(err)
+	}
+
+	// 8a-4b: Same scenario WITH epoch bump -> hits non-certified slow-path slot B guard!
+	mut fpg_h1 := pages.open_file(fpath, fcfg)!
+	defer {
+		fpg_h1.destroy()
+	}
+	mut fbt_h1 := open_bplus_tree(mut fpg_h1, fbt.meta_page_id(), cfg)!
+	defer {
+		fbt_h1.destroy()
+	}
+	orig_h1_meta := BTreeMeta{
+		root_id:         fbt_h1.root_page_id()
+		alt_meta_id:     fbt_h1.alt_meta_id
+		primary_meta_id: fbt_h1.meta_id
+		entry_count:     fbt_h1.len()
+		generation:      fbt_h1.generation()
+		height:          fbt_h1.height()
+	}
+	write_meta_page(mut fpg_h1, fbt_h1.meta_id, orig_h1_meta)!
+	write_meta_page(mut fpg_h1, fbt_h1.alt_meta_id, orig_h1_meta)!
+	mut fcur_h1 := fbt_h1.range(mut fpg_h1, unbounded_bound(), unbounded_bound())!
+	defer {
+		fcur_h1.destroy()
+	}
+	mut fh1_0, okfh1_0 := fcur_h1.next(mut fpg_h1)!
+	assert okfh1_0
+	fh1_0.destroy()
+
+	k_h1_ext := bytes_of('zzzy')
+	defer {
+		unsafe { k_h1_ext.free() }
+	}
+	mut fpg_h1_ext := pages.open_file(fpath, fcfg)!
+	mut fbt_h1_ext := open_bplus_tree(mut fpg_h1_ext, fbt_h1.meta_page_id(), cfg)!
+	fbt_h1_ext.put(mut fpg_h1_ext, k_h1_ext, v_mut)!
+	// Keep newer unallocated root ONLY in primary slot A; restore alt slot B to old meta!
+	write_meta_page(mut fpg_h1_ext, fbt_h1.alt_meta_id, orig_h1_meta)!
+	fbt_h1_ext.destroy()
+	fpg_h1_ext.close()!
+	fpg_h1_ext.destroy()
+
+	fpg_h1.clear_fault()
+	if mut fh1_bad, _ := fcur_h1.next(mut fpg_h1) {
+		fh1_bad.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_cursor_invalidated
+		errors.destroy_error(err)
+	}
+
+	// 8a-5 (H2 & H4): Calling bt.range() OR open_bplus_tree() on stale fpg_h1 AFTER external
+	//       single-slot publication outside local bitmap MUST fail closed with err_cursor_invalidated!
+	if mut fcur_h2 := fbt_h1.range(mut fpg_h1, unbounded_bound(), unbounded_bound()) {
+		fcur_h2.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_cursor_invalidated
+		errors.destroy_error(err)
+	}
+	if mut fbt_h4 := open_bplus_tree(mut fpg_h1, fbt_h1.meta_page_id(), cfg) {
+		fbt_h4.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_cursor_invalidated
+		errors.destroy_error(err)
+	}
+
+	// 8a-6 (Rev M1): Crash-recovered .buffered_write file image with one slot holding dead gen G+1
+	//       whose CoW spine pages never reached disk (zeroed/unallocated) -> open_bplus_tree
+	//       recovers at G AND read-only range() + full next() scan MUST succeed at G!
+	fpath_crash := join_path_owned(tmp_dir, 'btree_crash.pages')
+	defer {
+		idx_remove_file(fpath_crash)
+		unsafe { fpath_crash.free() }
+	}
+	mut fpg_c0 := pages.open_file(fpath_crash, fcfg)!
+	mut fbt_c0 := create_bplus_tree(mut fpg_c0, cfg)!
+	for i in 0 .. 20 {
+		k := make_seq_key4(i)
+		v := make_seq_val48(i)
+		fbt_c0.insert(mut fpg_c0, k, v)!
+		unsafe {
+			k.free()
+			v.free()
+		}
+	}
+	c0_meta_id := fbt_c0.meta_page_id()
+	c0_alt_id := fbt_c0.alt_meta_id
+	c0_gen := fbt_c0.generation()
+	// Write a crash-dead G+1 meta in alt_meta_id pointing at an unallocated PageId (e.g. 99).
+	dead_unalloc_pid := pages.new_page_id(99)!
+	dead_meta := BTreeMeta{
+		root_id:         dead_unalloc_pid
+		alt_meta_id:     c0_alt_id
+		primary_meta_id: c0_meta_id
+		entry_count:     21
+		generation:      c0_gen + 1
+		height:          fbt_c0.height()
+	}
+	write_meta_page(mut fpg_c0, c0_alt_id, dead_meta)!
+	fbt_c0.destroy()
+	fpg_c0.close()!
+	fpg_c0.destroy()
+
+	mut fpg_cr := pages.open_file(fpath_crash, fcfg)!
+	defer {
+		fpg_cr.destroy()
+	}
+	mut fbt_cr := open_bplus_tree(mut fpg_cr, c0_meta_id, cfg)!
+	defer {
+		fbt_cr.destroy()
+	}
+	assert fbt_cr.generation() == c0_gen
+	mut fcur_cr := fbt_cr.range(mut fpg_cr, unbounded_bound(), unbounded_bound())!
+	defer {
+		fcur_cr.destroy()
+	}
+	mut cr_seen := 0
+	for {
+		mut e, ok := fcur_cr.next(mut fpg_cr)!
+		if !ok {
+			break
+		}
+		e.destroy()
+		cr_seen++
+	}
+	assert cr_seen == 20
+
+	// 8b. External meta page corruption on disk -> detected at the EXACT first leaf switch
+	//     with err_corrupt_index.
+	mut fpg2 := pages.open_file(fpath, fcfg)!
+	defer {
+		fpg2.destroy()
+	}
+	mut fbt2 := open_bplus_tree(mut fpg2, fbt.meta_page_id(), cfg)!
+	defer {
+		fbt2.destroy()
+	}
+	mut fcur_cor := fbt2.range(mut fpg2, unbounded_bound(), unbounded_bound())!
+	defer {
+		fcur_cor.destroy()
+	}
+	cor_leaf0_len := fcur_cor.leaf_entries.len
+	assert cor_leaf0_len >= 2
+	mut fc0, okfc0 := fcur_cor.next(mut fpg2)!
+	assert okfc0
+	fc0.destroy()
+
+	mut disk_raw := idx_read_entire_file(fpath)!
+	m1_off := int(fbt2.meta_id.raw() - 1) * 512 + 32
+	m2_off := int(fbt2.alt_meta_id.raw() - 1) * 512 + 32
+	disk_raw[m1_off] ^= 0xff
+	disk_raw[m2_off] ^= 0xff
+	idx_write_file_sync(fpath, disk_raw, .buffered_write)!
+	unsafe { disk_raw.free() }
+
+	for _ in 1 .. cor_leaf0_len {
+		mut fc, okfc := fcur_cor.next(mut fpg2)!
+		assert okfc
+		fc.destroy()
+	}
+	if mut fc_bad, _ := fcur_cor.next(mut fpg2) {
+		fc_bad.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_index
+		errors.destroy_error(err)
+	}
+}
+
+fn test_btree_torn_meta_scrub_and_cursor_hardening_regressions() ! {
+	cfg := BPlusTreeConfig{
+		max_key_bytes:   64
+		max_value_bytes: 128
+		max_entries:     256
+	}
+
+	// R1 (BLOCKER): Under .none_checksum, 80B torn_write during height-1 -> height-2 split
+	//     followed by rollback + sibling BPlusTree allocating a leaf reusing the freed page ID
+	//     MUST NOT resurrect the torn generation or expose sibling entries!
+	mut pg_r1 := pages.open_memory(pages.PagerConfig{
+		page_size:    512
+		max_pages:    32
+		durability:   .memory_only
+		checksum:     .none_checksum
+		zero_on_free: true
+	})!
+	defer {
+		pg_r1.destroy()
+	}
+	sp_cfg := BPlusTreeConfig{
+		max_key_bytes:   128
+		max_value_bytes: 256
+		max_entries:     64
+	}
+	mut bt_r1 := create_bplus_tree(mut pg_r1, sp_cfg)!
+	defer {
+		bt_r1.destroy()
+	}
+	big_v := []u8{len: 200, cap: 200, init: u8(`x`)}
+	k1 := bytes_of('a1')
+	k2 := bytes_of('b2')
+	k3 := bytes_of('c3')
+	k_sib := bytes_of('sibling_key')
+	v_sib := bytes_of('sibling_val')
+	defer {
+		unsafe {
+			big_v.free()
+			k1.free()
+			k2.free()
+			k3.free()
+			k_sib.free()
+			v_sib.free()
+		}
+	}
+	bt_r1.put(mut pg_r1, k1, big_v)!
+	bt_r1.put(mut pg_r1, k2, big_v)!
+	assert bt_r1.height() == 1
+	gen_r1_before := bt_r1.generation()
+
+	// 7th write during 3rd put is write_meta_page (80B torn write under .none_checksum).
+	pg_r1.set_fault(pages.FaultSpec{
+		kind:       .torn_write
+		lifetime:   .one_shot
+		after_ops:  7
+		torn_bytes: 80
+	})!
+	if _ := bt_r1.put(mut pg_r1, k3, big_v) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_io_failed
+		errors.destroy_error(err)
+	}
+	pg_r1.clear_fault()
+
+	// Create sibling tree and allocate leaves reusing any rolled-back page IDs.
+	mut bt_sib_r1 := create_bplus_tree(mut pg_r1, sp_cfg)!
+	defer {
+		bt_sib_r1.destroy()
+	}
+	bt_sib_r1.put(mut pg_r1, k_sib, v_sib)!
+
+	mut bt_r1_re := open_bplus_tree(mut pg_r1, bt_r1.meta_page_id(), sp_cfg)!
+	defer {
+		bt_r1_re.destroy()
+	}
+	assert bt_r1_re.generation() == gen_r1_before
+	assert bt_r1_re.height() == 1
+	mut gr1_sib := bt_r1_re.get(mut pg_r1, k_sib)!
+	assert !gr1_sib.is_found()
+	gr1_sib.destroy()
+	mut gr1_k1 := bt_r1_re.get(mut pg_r1, k1)!
+	assert gr1_k1.is_found() && pages.equal_bytes(gr1_k1.value_view(), big_v)
+	gr1_k1.destroy()
+
+	// Sticky 80B torn_write (scrubbing also fails): must fence bt and preserve newly_alloc so
+	// sibling tree cannot reuse torn root PageId; reopen still recovers original height-1 tree!
+	mut pg_r1s := pages.open_memory(pages.PagerConfig{
+		page_size:    512
+		max_pages:    32
+		durability:   .memory_only
+		checksum:     .none_checksum
+		zero_on_free: true
+	})!
+	defer {
+		pg_r1s.destroy()
+	}
+	mut bt_r1s := create_bplus_tree(mut pg_r1s, sp_cfg)!
+	defer {
+		bt_r1s.destroy()
+	}
+	bt_r1s.put(mut pg_r1s, k1, big_v)!
+	bt_r1s.put(mut pg_r1s, k2, big_v)!
+	gen_r1s_before := bt_r1s.generation()
+	pg_r1s.set_fault(pages.FaultSpec{
+		kind:       .torn_write
+		lifetime:   .sticky
+		after_ops:  7
+		torn_bytes: 80
+	})!
+	if _ := bt_r1s.put(mut pg_r1s, k3, big_v) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_io_failed
+		errors.destroy_error(err)
+	}
+	pg_r1s.clear_fault()
+	// Handle must be fenced because scrubbing failed.
+	if _ := bt_r1s.put(mut pg_r1s, k3, big_v) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_io_failed
+		errors.destroy_error(err)
+	}
+	mut bt_sib_r1s := create_bplus_tree(mut pg_r1s, sp_cfg)!
+	defer {
+		bt_sib_r1s.destroy()
+	}
+	bt_sib_r1s.put(mut pg_r1s, k_sib, v_sib)!
+	mut bt_r1s_re := open_bplus_tree(mut pg_r1s, bt_r1s.meta_page_id(), sp_cfg)!
+	defer {
+		bt_r1s_re.destroy()
+	}
+	assert bt_r1s_re.generation() == gen_r1s_before
+	assert bt_r1s_re.height() == 1
+	mut gr1s_sib := bt_r1s_re.get(mut pg_r1s, k_sib)!
+	assert !gr1s_sib.is_found()
+	gr1s_sib.destroy()
+	// M1 regression: fenced destroy_pages() MUST reclaim original tree, meta slots, AND orphaned
+	// split pages retained in fenced_allocs (zero permanently leaked pages on pg_r1s!).
+	bt_sib_r1s.destroy_pages(mut pg_r1s)!
+	bt_r1s.destroy_pages(mut pg_r1s)!
+	assert pg_r1s.page_count() == 0
+
+	// R2 (HIGH #1): Consumed one-shot .corrupt_byte on newer primary slot MUST NOT certify stale
+	//     alt-slot epoch; subsequent fault-free next() MUST fail with err_cursor_invalidated!
+	mut pg_r2 := make_mem_pager(512, 32)!
+	defer {
+		pg_r2.destroy()
+	}
+	mut bt_r2 := create_bplus_tree(mut pg_r2, cfg)!
+	defer {
+		bt_r2.destroy()
+	}
+	for i in 0 .. 5 {
+		k := make_seq_key4(i)
+		v := make_seq_val48(i)
+		bt_r2.insert(mut pg_r2, k, v)!
+		unsafe {
+			k.free()
+			v.free()
+		}
+	}
+	// Ensure next mutation writes to primary meta_id (odd next_gen -> meta_id).
+	if bt_r2.generation() % 2 != 0 {
+		kx := bytes_of('k099')
+		bt_r2.insert(mut pg_r2, kx, v_sib)!
+		unsafe { kx.free() }
+	}
+	assert bt_r2.generation() % 2 == 0
+	mut cur_r2 := bt_r2.range(mut pg_r2, unbounded_bound(), unbounded_bound())!
+	defer {
+		cur_r2.destroy()
+	}
+	mut er2_0, okr2_0 := cur_r2.next(mut pg_r2)!
+	assert okr2_0
+	er2_0.destroy()
+
+	// 84B late torn write publishes odd next_gen to primary meta_id while alt_meta_id stays at old gen!
+	pg_r2.set_fault(pages.FaultSpec{
+		kind:       .torn_write
+		lifetime:   .one_shot
+		after_ops:  3
+		torn_bytes: 84
+	})!
+	k_r2_new := bytes_of('k500')
+	defer {
+		unsafe { k_r2_new.free() }
+	}
+	if _ := bt_r2.put(mut pg_r2, k_r2_new, v_sib) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_io_failed
+		errors.destroy_error(err)
+	}
+	pg_r2.clear_fault()
+
+	// Inject one-shot corrupt_byte on read #1 (primary meta slot): verify_cursor_meta detects the
+	// consumed fault, retries cleanly, and immediately fails closed with err_cursor_invalidated
+	// (0 stale rows yielded, and cache remains disarmed!).
+	pg_r2.set_fault(pages.FaultSpec{
+		kind:           .corrupt_byte
+		lifetime:       .one_shot
+		after_ops:      1
+		corrupt_offset: 32
+		corrupt_mask:   0xff
+	})!
+	if mut er2_1, _ := cur_r2.next(mut pg_r2) {
+		er2_1.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_cursor_invalidated
+		errors.destroy_error(err)
+	}
+	assert !pg_r2.has_active_fault()
+	assert cur_r2.verified_pager_epoch == 0
+	assert !cur_r2.spine_certified
+	// Subsequent call remains fail-closed.
+	if mut er2_2, _ := cur_r2.next(mut pg_r2) {
+		er2_2.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_cursor_invalidated
+		errors.destroy_error(err)
+	}
+
+	// R3 (HIGH #2): Incomplete spine verification (leftmost leaf CRC corruption) MUST NOT set
+	//     spine_certified or arm verified_pager_epoch!
+	mut pg_r3 := make_mem_pager(512, 64)!
+	defer {
+		pg_r3.destroy()
+	}
+	mut bt_r3 := create_bplus_tree(mut pg_r3, cfg)!
+	defer {
+		bt_r3.destroy()
+	}
+	for i in 0 .. 25 {
+		k := make_seq_key4(i)
+		v := make_seq_val48(i)
+		bt_r3.insert(mut pg_r3, k, v)!
+		unsafe {
+			k.free()
+			v.free()
+		}
+	}
+	assert bt_r3.height() >= 2
+	// Locate leftmost leaf page ID.
+	mut pbuf3 := []u8{len: 512, cap: 512}
+	defer {
+		unsafe { pbuf3.free() }
+	}
+	mut left_pid := bt_r3.root_page_id()
+	for _ in 0 .. int(bt_r3.height()) - 1 {
+		rk3, rlen3 := read_page_payload_into(mut pg_r3, left_pid, mut pbuf3)!
+		mut rn3 := decode_internal_payload(rk3, pbuf3[..rlen3])!
+		left_pid = rn3.children[0]
+		rn3.destroy()
+	}
+	raw3_sz := int(pg_r3.raw_size_bytes())
+	mut raw3 := []u8{len: raw3_sz, cap: raw3_sz}
+	defer {
+		unsafe { raw3.free() }
+	}
+	_ = pg_r3.copy_raw_bytes_into(mut raw3)!
+	raw3[int(left_pid.raw() - 1) * 512 + pages.page_header_bytes + 2] ^= 0xff
+
+	mut pg_r3_bad := pages.open_memory_from_bytes(raw3, pages.PagerConfig{
+		page_size:    512
+		max_pages:    64
+		durability:   .memory_only
+		checksum:     .crc32c
+		zero_on_free: true
+	})!
+	defer {
+		pg_r3_bad.destroy()
+	}
+	mut bt_r3_bad := open_bplus_tree(mut pg_r3_bad, bt_r3.meta_page_id(), cfg)!
+	defer {
+		bt_r3_bad.destroy()
+	}
+	k_right := make_seq_key4(20)
+	defer {
+		unsafe { k_right.free() }
+	}
+	mut cur_r3 := bt_r3_bad.range(mut pg_r3_bad, inclusive_bound(k_right), unbounded_bound())!
+	defer {
+		cur_r3.destroy()
+	}
+	assert !cur_r3.spine_certified
+	assert cur_r3.verified_pager_epoch == 0
+
+	// R4 (HIGH #3): Direct free + reallocation of buffered leaf (height-1) AND retained internal
+	//     frame (height-2) under identical PageId with meta slots unchanged -> MUST fail closed
+	//     with err_cursor_invalidated!
+	mut pg_r4 := make_mem_pager(512, 32)!
+	defer {
+		pg_r4.destroy()
+	}
+	mut bt_r4 := create_bplus_tree(mut pg_r4, cfg)!
+	defer {
+		bt_r4.destroy()
+	}
+	bt_r4.insert(mut pg_r4, k1, v_sib)!
+	bt_r4.insert(mut pg_r4, k2, v_sib)!
+	assert bt_r4.height() == 1
+	leaf_pid4 := bt_r4.root_page_id()
+
+	mut cur_r4 := bt_r4.range(mut pg_r4, unbounded_bound(), unbounded_bound())!
+	defer {
+		cur_r4.destroy()
+	}
+	mut er4_0, okr4_0 := cur_r4.next(mut pg_r4)!
+	assert okr4_0
+	er4_0.destroy()
+
+	// Free and reallocate the exact leaf PageId as a fresh valid .index_leaf without touching meta pages!
+	pg_r4.free_page(leaf_pid4)!
+	pg_r4.ensure_allocated(leaf_pid4, .index_leaf)!
+	mut repl_entries := [LeafEntry{
+		key: clone_bytes(k_sib)
+		val: clone_bytes(v_sib)
+	}]
+	defer {
+		repl_entries[0].destroy()
+		unsafe { repl_entries.free() }
+	}
+	repl_pay := encode_leaf_payload(repl_entries)!
+	defer {
+		unsafe { repl_pay.free() }
+	}
+	mut repl_pg := pages.new_page(leaf_pid4, .index_leaf, 512)!
+	defer {
+		repl_pg.destroy()
+	}
+	repl_pg.set_payload(repl_pay, bt_r4.generation())!
+	pg_r4.write_page(&repl_pg)!
+
+	if mut er4_1, _ := cur_r4.next(mut pg_r4) {
+		er4_1.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_cursor_invalidated
+		errors.destroy_error(err)
+	}
+
+	// Also verify retained internal frame free + reallocation under same PageId fails closed.
+	mut pg_r4b := make_mem_pager(512, 64)!
+	defer {
+		pg_r4b.destroy()
+	}
+	mut bt_r4b := create_bplus_tree(mut pg_r4b, cfg)!
+	defer {
+		bt_r4b.destroy()
+	}
+	for i in 0 .. 20 {
+		k := make_seq_key4(i)
+		v := make_seq_val48(i)
+		bt_r4b.insert(mut pg_r4b, k, v)!
+		unsafe {
+			k.free()
+			v.free()
+		}
+	}
+	assert bt_r4b.height() >= 2
+	mut cur_r4b := bt_r4b.range(mut pg_r4b, unbounded_bound(), unbounded_bound())!
+	defer {
+		cur_r4b.destroy()
+	}
+	mut er4b_0, okr4b_0 := cur_r4b.next(mut pg_r4b)!
+	assert okr4b_0
+	er4b_0.destroy()
+	frame_pid4 := cur_r4b.frames[0].page_id
+	mut frame_copy := pg_r4b.read_page(frame_pid4)!
+	defer {
+		frame_copy.destroy()
+	}
+	pg_r4b.free_page(frame_pid4)!
+	pg_r4b.ensure_allocated(frame_pid4, .index_internal)!
+	pg_r4b.write_page(&frame_copy)!
+	if mut er4b_1, _ := cur_r4b.next(mut pg_r4b) {
+		er4b_1.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_cursor_invalidated
+		errors.destroy_error(err)
+	}
+
+	// R5 (HIGH #4) & R6 (HIGH #5): Atomic advance_to_next_leaf on transient io_read_error retry
+	//     (zero skipped keys!) AND bounds-safe rejection when internal node shrinks children!
+	mut pg_r5 := make_mem_pager(512, 64)!
+	defer {
+		pg_r5.destroy()
+	}
+	mut bt_r5 := create_bplus_tree(mut pg_r5, cfg)!
+	defer {
+		bt_r5.destroy()
+	}
+	r5_n := 30
+	for i in 0 .. r5_n {
+		k := make_seq_key4(i)
+		v := make_seq_val48(i)
+		bt_r5.insert(mut pg_r5, k, v)!
+		unsafe {
+			k.free()
+			v.free()
+		}
+	}
+	assert bt_r5.height() >= 2
+
+	mut cur_r5 := bt_r5.range(mut pg_r5, unbounded_bound(), unbounded_bound())!
+	defer {
+		cur_r5.destroy()
+	}
+	r5_leaf0_len := cur_r5.leaf_entries.len
+	for i in 0 .. r5_leaf0_len {
+		mut e, ok := cur_r5.next(mut pg_r5)!
+		assert ok
+		ek := make_seq_key4(i)
+		assert pages.equal_bytes(e.key_view(), ek)
+		unsafe { ek.free() }
+		e.destroy()
+	}
+	// Trigger transient io_read_error right on the leaf advance (after_ops: 5 fires during
+	// advance_to_next_leaf after verify_cursor_meta reads meta + spine on height 2).
+	// Even simpler: compute exact reads during verify_cursor_meta (1 meta A + 2 spine + 1 meta B = 4),
+	// so after_ops: 5 hits read_page_payload_into inside advance_to_next_leaf!
+	pg_r5.set_fault(pages.FaultSpec{
+		kind:      .io_read_error
+		lifetime:  .one_shot
+		after_ops: 5
+	})!
+	if mut e_fail, _ := cur_r5.next(mut pg_r5) {
+		e_fail.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_io_failed
+		errors.destroy_error(err)
+	}
+	pg_r5.clear_fault()
+	// Retry MUST yield key r5_leaf0_len through r5_n - 1 with ZERO skipped entries!
+	for i in r5_leaf0_len .. r5_n {
+		mut e, ok := cur_r5.next(mut pg_r5)!
+		assert ok
+		ek := make_seq_key4(i)
+		assert pages.equal_bytes(e.key_view(), ek)
+		unsafe { ek.free() }
+		e.destroy()
+	}
+	mut e_eof5, ok_eof5 := cur_r5.next(mut pg_r5)!
+	assert !ok_eof5
+	e_eof5.destroy()
+
+	// R6 (HIGH #5): Validly encoded internal page rewritten with fewer children than cached
+	//     frame key_count MUST return err_corrupt_index instead of out-of-bounds panic!
+	mut cur_r6 := bt_r5.range(mut pg_r5, unbounded_bound(), unbounded_bound())!
+	defer {
+		cur_r6.destroy()
+	}
+	r6_leaf0_len := cur_r6.leaf_entries.len
+	for _ in 0 .. r6_leaf0_len {
+		mut e, ok := cur_r6.next(mut pg_r5)!
+		assert ok
+		e.destroy()
+	}
+	// Replace deepest internal frame page with a valid 1-child (0-key) internal node.
+	parent_pid6 := cur_r6.frames[cur_r6.frames.len - 1].page_id
+	mut shrunk_children := [cur_r6.leaf_page_id]
+	defer {
+		unsafe { shrunk_children.free() }
+	}
+	shrunk_pay := encode_internal_payload(shrunk_children, []SepKey{})!
+	defer {
+		unsafe { shrunk_pay.free() }
+	}
+	mut shrunk_pg := pages.new_page(parent_pid6, .index_internal, 512)!
+	defer {
+		shrunk_pg.destroy()
+	}
+	shrunk_pg.set_payload(shrunk_pay, bt_r5.generation())!
+	pg_r5.write_page(&shrunk_pg)!
+	if mut e_r6, _ := cur_r6.next(mut pg_r5) {
+		e_r6.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_index
+		errors.destroy_error(err)
+	}
+
+	// R7 (HIGH #6 & MEDIUM #1): Reciprocal alt_meta_id check AND asymmetric equal-generation conflict.
+	mut pg_r7 := make_mem_pager(512, 32)!
+	defer {
+		pg_r7.destroy()
+	}
+	mut bt_r7 := create_bplus_tree(mut pg_r7, cfg)!
+	defer {
+		bt_r7.destroy()
+	}
+	bt_r7.insert(mut pg_r7, k1, v_sib)!
+	bt_r7.insert(mut pg_r7, k2, v_sib)!
+	unrelated_pg := pg_r7.allocate_page(.meta_page)!
+
+	// 7a. Forged alt slot with wrong alt_meta_id != cand_alt and higher generation must be ignored!
+	bad_alt_id := BTreeMeta{
+		root_id:         bt_r7.root_page_id()
+		alt_meta_id:     unrelated_pg
+		primary_meta_id: bt_r7.meta_id
+		entry_count:     bt_r7.len()
+		generation:      bt_r7.generation() + 5
+		height:          bt_r7.height()
+	}
+	write_meta_page(mut pg_r7, bt_r7.alt_meta_id, bad_alt_id)!
+	mut bt_r7_re := open_bplus_tree(mut pg_r7, bt_r7.meta_page_id(), cfg)!
+	defer {
+		bt_r7_re.destroy()
+	}
+	assert bt_r7_re.generation() == bt_r7.generation()
+	assert bt_r7_re.alt_meta_id == bt_r7.alt_meta_id
+
+	// 7b. Asymmetric equal-generation conflict (slot B has same generation as slot A, valid spine,
+	//     different entry_count, valid reciprocal IDs) -> MUST fail closed with err_corrupt_index!
+	asym_conflict := BTreeMeta{
+		root_id:         bt_r7.root_page_id()
+		alt_meta_id:     bt_r7.alt_meta_id
+		primary_meta_id: bt_r7.meta_id
+		entry_count:     bt_r7.len() + 1
+		generation:      bt_r7.generation()
+		height:          bt_r7.height()
+	}
+	write_meta_page(mut pg_r7, bt_r7.alt_meta_id, asym_conflict)!
+	if mut bt_bad_eq := open_bplus_tree(mut pg_r7, bt_r7.meta_page_id(), cfg) {
+		bt_bad_eq.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_index
+		errors.destroy_error(err)
+	}
+
+	// 7c (H1 regression): Odd-generation height-1 -> height-2 commit under .none_checksum where
+	//     primary meta write succeeds (gen 5, height 2) and mirror alt write hits 80B torn_write
+	//     (gen 5, stale height 1) -> reopen MUST fall back to intact primary slot (NOT brick with
+	//     equal-generation conflict) and recover all committed keys!
+	mut pg_mir_torn := pages.open_memory(pages.PagerConfig{
+		page_size:    512
+		max_pages:    32
+		durability:   .memory_only
+		checksum:     .none_checksum
+		zero_on_free: true
+	})!
+	defer {
+		pg_mir_torn.destroy()
+	}
+	mut bt_mt := create_bplus_tree(mut pg_mir_torn, sp_cfg)!
+	defer {
+		bt_mt.destroy()
+	}
+	// Advance to even generation 4 with 2 keys in height-1 leaf so 3rd key commits odd gen 5
+	// (primary target, alt mirror) while splitting height 1 -> 2!
+	bt_mt.put(mut pg_mir_torn, k1, big_v)!
+	bt_mt.put(mut pg_mir_torn, k1, big_v)!
+	bt_mt.put(mut pg_mir_torn, k2, big_v)!
+	assert bt_mt.generation() == 4
+	assert bt_mt.height() == 1
+	// Writes during 3rd key split: 2*(left leaf + right leaf + new root) = 6,
+	// 7th = target_meta (primary, succeeds!), 8th = free old leaf, 9th = mirror other_meta (TORN 80B!).
+	pg_mir_torn.set_fault(pages.FaultSpec{
+		kind:       .torn_write
+		lifetime:   .one_shot
+		after_ops:  9
+		torn_bytes: 80
+	})!
+	if _ := bt_mt.put(mut pg_mir_torn, k3, big_v) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_io_failed
+		errors.destroy_error(err)
+	}
+	pg_mir_torn.clear_fault()
+	mut bt_mt_re := open_bplus_tree(mut pg_mir_torn, bt_mt.meta_page_id(), sp_cfg)!
+	defer {
+		bt_mt_re.destroy()
+	}
+	assert bt_mt_re.generation() == 5
+	assert bt_mt_re.height() == 2
+	assert bt_mt_re.len() == 3
+	mut gmt3 := bt_mt_re.get(mut pg_mir_torn, k3)!
+	assert gmt3.is_found() && pages.equal_bytes(gmt3.value_view(), big_v)
+	gmt3.destroy()
+
+	// 7d (H3 regression): Forged primary slot A of Tree 1 naming Tree 2's meta page OR leaf page
+	//     as alt_meta_id MUST fail closed with err_corrupt_index so Tree 1 can never adopt,
+	//     overwrite, or free Tree 2's pages!
+	mut pg_h3 := make_mem_pager(512, 32)!
+	defer {
+		pg_h3.destroy()
+	}
+	mut bt_t1 := create_bplus_tree(mut pg_h3, cfg)!
+	defer {
+		bt_t1.destroy()
+	}
+	bt_t1.insert(mut pg_h3, k1, v_sib)!
+	mut bt_t2 := create_bplus_tree(mut pg_h3, cfg)!
+	defer {
+		bt_t2.destroy()
+	}
+	bt_t2.insert(mut pg_h3, k2, v_sib)!
+
+	// 7d-1: Tree 1 primary claims Tree 2's primary meta page as alt_meta_id.
+	forged_foreign_meta := BTreeMeta{
+		root_id:         bt_t1.root_page_id()
+		alt_meta_id:     bt_t2.meta_page_id()
+		primary_meta_id: bt_t1.meta_id
+		entry_count:     bt_t1.len()
+		generation:      bt_t1.generation()
+		height:          bt_t1.height()
+	}
+	write_meta_page(mut pg_h3, bt_t1.meta_id, forged_foreign_meta)!
+	if mut bt_bad_f1 := open_bplus_tree(mut pg_h3, bt_t1.meta_page_id(), cfg) {
+		bt_bad_f1.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_index
+		errors.destroy_error(err)
+	}
+
+	// 7d-2: Tree 1 primary claims Tree 2's leaf page as alt_meta_id.
+	forged_foreign_leaf := BTreeMeta{
+		root_id:         bt_t1.root_page_id()
+		alt_meta_id:     bt_t2.root_page_id()
+		primary_meta_id: bt_t1.meta_id
+		entry_count:     bt_t1.len()
+		generation:      bt_t1.generation()
+		height:          bt_t1.height()
+	}
+	write_meta_page(mut pg_h3, bt_t1.meta_id, forged_foreign_leaf)!
+	if mut bt_bad_f2 := open_bplus_tree(mut pg_h3, bt_t1.meta_page_id(), cfg) {
+		bt_bad_f2.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_index
+		errors.destroy_error(err)
+	}
+	// Tree 2 remains completely intact.
+	mut bt_t2_ok := open_bplus_tree(mut pg_h3, bt_t2.meta_page_id(), cfg)!
+	defer {
+		bt_t2_ok.destroy()
+	}
+	mut gt2 := bt_t2_ok.get(mut pg_h3, k2)!
+	assert gt2.is_found() && pages.equal_bytes(gt2.value_view(), v_sib)
+	gt2.destroy()
+
+	// R8 (MEDIUM #4): Active-cursor 72B .none_checksum tear, empty/exhausted cursors, and
+	//     exclusive start bound past last key of starting leaf.
+	mut pg_r8 := pages.open_memory(pages.PagerConfig{
+		page_size:    512
+		max_pages:    32
+		durability:   .memory_only
+		checksum:     .none_checksum
+		zero_on_free: true
+	})!
+	defer {
+		pg_r8.destroy()
+	}
+	mut bt_r8 := create_bplus_tree(mut pg_r8, cfg)!
+	defer {
+		bt_r8.destroy()
+	}
+	// Empty tree cursor stays clean EOF across repeated calls.
+	mut cur_empty := bt_r8.range(mut pg_r8, unbounded_bound(), unbounded_bound())!
+	defer {
+		cur_empty.destroy()
+	}
+	for _ in 0 .. 2 {
+		mut ee, okee := cur_empty.next(mut pg_r8)!
+		assert !okee
+		ee.destroy()
+	}
+
+	bt_r8.put(mut pg_r8, k1, v_sib)!
+	bt_r8.put(mut pg_r8, k2, v_sib)!
+	mut cur_72 := bt_r8.range(mut pg_r8, unbounded_bound(), unbounded_bound())!
+	defer {
+		cur_72.destroy()
+	}
+	mut e72_0, ok72_0 := cur_72.next(mut pg_r8)!
+	assert ok72_0 && pages.equal_bytes(e72_0.key_view(), k1)
+	e72_0.destroy()
+
+	pg_r8.set_fault(pages.FaultSpec{
+		kind:       .torn_write
+		lifetime:   .one_shot
+		after_ops:  3
+		torn_bytes: 72
+	})!
+	if _ := bt_r8.put(mut pg_r8, k3, v_sib) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_io_failed
+		errors.destroy_error(err)
+	}
+	pg_r8.clear_fault()
+	mut e72_1, ok72_1 := cur_72.next(mut pg_r8)!
+	assert ok72_1 && pages.equal_bytes(e72_1.key_view(), k2)
+	e72_1.destroy()
+	mut e72_eof, ok72_eof := cur_72.next(mut pg_r8)!
+	assert !ok72_eof
+	e72_eof.destroy()
+	// Repeated call on exhausted cursor remains clean EOF.
+	mut e72_eof2, ok72_eof2 := cur_72.next(mut pg_r8)!
+	assert !ok72_eof2
+	e72_eof2.destroy()
+
+	// Exclusive start bound on the last key of leaf 0 starts with leaf_pos == leaf_entries.len
+	// and must cleanly advance to leaf 1 on the very first next() call.
+	mut pg_r8b := make_mem_pager(512, 64)!
+	defer {
+		pg_r8b.destroy()
+	}
+	mut bt_r8b := create_bplus_tree(mut pg_r8b, cfg)!
+	defer {
+		bt_r8b.destroy()
+	}
+	for i in 0 .. 20 {
+		k := make_seq_key4(i)
+		v := make_seq_val48(i)
+		bt_r8b.insert(mut pg_r8b, k, v)!
+		unsafe {
+			k.free()
+			v.free()
+		}
+	}
+	mut cur_probe := bt_r8b.range(mut pg_r8b, unbounded_bound(), unbounded_bound())!
+	last_idx_leaf0 := cur_probe.leaf_entries.len - 1
+	cur_probe.destroy()
+	k_last0 := make_seq_key4(last_idx_leaf0)
+	defer {
+		unsafe { k_last0.free() }
+	}
+	mut cur_past := bt_r8b.range(mut pg_r8b, exclusive_bound(k_last0), unbounded_bound())!
+	defer {
+		cur_past.destroy()
+	}
+	assert cur_past.leaf_pos == cur_past.leaf_entries.len
+	mut ep0, okep0 := cur_past.next(mut pg_r8b)!
+	assert okep0
+	k_exp_next := make_seq_key4(last_idx_leaf0 + 1)
+	assert pages.equal_bytes(ep0.key_view(), k_exp_next)
+	unsafe { k_exp_next.free() }
+	ep0.destroy()
+
+	// R9 (Round 4 B1, B2, H1, H2, M1 regressions):
+	// 9a (B1): Interrupted destroy_pages() on fenced tree with fenced_allocs -> sibling allocates
+	//          freed PageId -> retry destroy_pages() MUST NOT free the sibling's reallocated page!
+	mut pg_b1 := pages.open_memory(pages.PagerConfig{
+		page_size:    512
+		max_pages:    32
+		durability:   .memory_only
+		checksum:     .none_checksum
+		zero_on_free: true
+	})!
+	defer {
+		pg_b1.destroy()
+	}
+	mut bt_b1 := create_bplus_tree(mut pg_b1, sp_cfg)!
+	defer {
+		bt_b1.destroy()
+	}
+	bt_b1.put(mut pg_b1, k1, big_v)!
+	bt_b1.put(mut pg_b1, k2, big_v)!
+	pg_b1.set_fault(pages.FaultSpec{
+		kind:       .torn_write
+		lifetime:   .sticky
+		after_ops:  7
+		torn_bytes: 80
+	})!
+	if _ := bt_b1.put(mut pg_b1, k3, big_v) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_io_failed
+		errors.destroy_error(err)
+	}
+	pg_b1.clear_fault()
+	assert bt_b1.fenced
+	assert bt_b1.fenced_allocs.len >= 2
+	// Interrupt destroy_pages() on the 2nd free_page write so the 1st freed fenced_alloc is
+	// returned to the free bitmap and immediately reused by a sibling page!
+	pg_b1.set_fault(pages.FaultSpec{
+		kind:      .io_write_error
+		lifetime:  .one_shot
+		after_ops: 2
+	})!
+	if _ := bt_b1.destroy_pages(mut pg_b1) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_io_failed
+		errors.destroy_error(err)
+	}
+	pg_b1.clear_fault()
+	sib_pid := pg_b1.allocate_page(.data_page)!
+	mut sib_pg := pages.new_page(sib_pid, .data_page, 512)!
+	defer {
+		sib_pg.destroy()
+	}
+	sib_pg.set_payload(v_sib, 77)!
+	pg_b1.write_page(&sib_pg)!
+	// Retry destroy_pages() MUST succeed while leaving sib_pid allocated and intact!
+	bt_b1.destroy_pages(mut pg_b1)!
+	assert pg_b1.is_page_allocated(sib_pid)
+	assert pg_b1.page_count() == 1
+	mut sib_read := pg_b1.read_page(sib_pid)!
+	defer {
+		sib_read.destroy()
+	}
+	assert pages.equal_bytes(sib_read.payload_view(), v_sib)
+
+	// 9b (B2): Unallocated alt_meta_id MUST be rejected by open_bplus_tree (cannot silently adopt
+	//          an unallocated slot that would be overwritten by the first root leaf allocation).
+	mut pg_b2 := make_mem_pager(512, 16)!
+	defer {
+		pg_b2.destroy()
+	}
+	mut bt_b2 := create_bplus_tree(mut pg_b2, cfg)!
+	b2_meta_id := bt_b2.meta_page_id()
+	b2_alt_id := bt_b2.alt_meta_id
+	bt_b2.destroy()
+	pg_b2.free_page(b2_alt_id)!
+	if mut bt_b2_re := open_bplus_tree(mut pg_b2, b2_meta_id, cfg) {
+		bt_b2_re.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_index
+		errors.destroy_error(err)
+	}
+
+	// 9c (H1): Noncontiguous meta slots (primary A = page 1, unrelated page = 2, alt B = page 3)
+	//          + even-generation height 1 -> 2 split with 80B torn primary mirror write under
+	//          .none_checksum -> fresh open_bplus_tree recovers committed alt B intact!
+	mut pg_nc_alt := pages.open_memory(pages.PagerConfig{
+		page_size:    512
+		max_pages:    32
+		durability:   .memory_only
+		checksum:     .none_checksum
+		zero_on_free: true
+	})!
+	defer {
+		pg_nc_alt.destroy()
+	}
+	p_a := pg_nc_alt.allocate_page(.meta_page)!
+	_ = pg_nc_alt.allocate_page(.data_page)!
+	p_b := pg_nc_alt.allocate_page(.meta_page)!
+	assert p_b.raw() == p_a.raw() + 2
+	init_a := BTreeMeta{
+		root_id:         pages.PageId{}
+		alt_meta_id:     p_b
+		primary_meta_id: p_a
+		entry_count:     0
+		generation:      1
+		height:          0
+	}
+	init_b := BTreeMeta{
+		root_id:         pages.PageId{}
+		alt_meta_id:     p_b
+		primary_meta_id: p_a
+		entry_count:     0
+		generation:      0
+		height:          0
+	}
+	write_meta_page(mut pg_nc_alt, p_a, init_a)!
+	write_meta_page(mut pg_nc_alt, p_b, init_b)!
+	mut bt_nc_alt := open_bplus_tree(mut pg_nc_alt, p_a, sp_cfg)!
+	defer {
+		bt_nc_alt.destroy()
+	}
+	// Put 2 keys -> gen 3 (odd) in height-1 leaf; 3rd key commits even gen 4 (target = alt B,
+	// mirror = primary A) while splitting height 1 -> 2!
+	bt_nc_alt.put(mut pg_nc_alt, k1, big_v)!
+	bt_nc_alt.put(mut pg_nc_alt, k2, big_v)!
+	assert bt_nc_alt.generation() == 3
+	assert bt_nc_alt.height() == 1
+	// Writes: 6 (split pages) + 1 (target alt B) + 1 (free old leaf) + 1 (mirror primary A -> TORN 80B!).
+	pg_nc_alt.set_fault(pages.FaultSpec{
+		kind:       .torn_write
+		lifetime:   .one_shot
+		after_ops:  9
+		torn_bytes: 80
+	})!
+	if _ := bt_nc_alt.put(mut pg_nc_alt, k3, big_v) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_io_failed
+		errors.destroy_error(err)
+	}
+	pg_nc_alt.clear_fault()
+	mut bt_nc_alt_re := open_bplus_tree(mut pg_nc_alt, p_a, sp_cfg)!
+	defer {
+		bt_nc_alt_re.destroy()
+	}
+	assert bt_nc_alt_re.generation() == 4
+	assert bt_nc_alt_re.height() == 2
+	assert bt_nc_alt_re.alt_meta_id == p_b
+	mut g_nca := bt_nc_alt_re.get(mut pg_nc_alt, k3)!
+	assert g_nca.is_found() && pages.equal_bytes(g_nca.value_view(), big_v)
+	g_nca.destroy()
+
+	// 9d (H2): Foreign metadata page with MISMATCHED page_lsn targeted as alt_meta_id MUST
+	//          still be rejected with err_corrupt_index!
+	mut pg_h2f := make_mem_pager(512, 32)!
+	defer {
+		pg_h2f.destroy()
+	}
+	mut bt_h2a := create_bplus_tree(mut pg_h2f, cfg)!
+	defer {
+		bt_h2a.destroy()
+	}
+	bt_h2a.insert(mut pg_h2f, k1, v_sib)!
+	mut bt_h2b := create_bplus_tree(mut pg_h2f, cfg)!
+	defer {
+		bt_h2b.destroy()
+	}
+	// Overwrite bt_h2b's primary meta page with mismatched page_lsn (lsn = 999 != generation).
+	foreign_meta_pay := encode_meta_payload(BTreeMeta{
+		root_id:         pages.PageId{}
+		alt_meta_id:     bt_h2b.alt_meta_id
+		primary_meta_id: bt_h2b.meta_id
+		entry_count:     0
+		generation:      1
+		height:          0
+	})!
+	defer {
+		unsafe { foreign_meta_pay.free() }
+	}
+	mut foreign_pg := pages.new_page(bt_h2b.meta_id, .meta_page, 512)!
+	defer {
+		foreign_pg.destroy()
+	}
+	foreign_pg.set_payload(foreign_meta_pay, 999)!
+	pg_h2f.write_page(&foreign_pg)!
+	// Forge bt_h2a primary to name bt_h2b.meta_id as its alt_meta_id.
+	forged_h2a := BTreeMeta{
+		root_id:         bt_h2a.root_page_id()
+		alt_meta_id:     bt_h2b.meta_id
+		primary_meta_id: bt_h2a.meta_id
+		entry_count:     bt_h2a.len()
+		generation:      bt_h2a.generation()
+		height:          bt_h2a.height()
+	}
+	write_meta_page(mut pg_h2f, bt_h2a.meta_id, forged_h2a)!
+	if mut bt_h2_bad := open_bplus_tree(mut pg_h2f, bt_h2a.meta_page_id(), cfg) {
+		bt_h2_bad.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_index
+		errors.destroy_error(err)
+	}
+
+	// 9e (M1): Failed rollback during put() (sticky io_write_error on write 3 of empty tree's
+	//          first put -> meta write fails AND rollback free_page fails) retains failed
+	//          allocation so clearing fault + destroy_pages() reclaims ALL pages (page_count == 0)!
+	mut pg_m1r := make_mem_pager(512, 16)!
+	defer {
+		pg_m1r.destroy()
+	}
+	mut bt_m1r := create_bplus_tree(mut pg_m1r, cfg)!
+	defer {
+		bt_m1r.destroy()
+	}
+	pg_m1r.set_fault(pages.FaultSpec{
+		kind:      .io_write_error
+		lifetime:  .sticky
+		after_ops: 3
+	})!
+	if _ := bt_m1r.put(mut pg_m1r, k1, v_sib) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_io_failed
+		errors.destroy_error(err)
+	}
+	pg_m1r.clear_fault()
+	assert bt_m1r.fenced_allocs.len == 1
+	bt_m1r.destroy_pages(mut pg_m1r)!
+	assert pg_m1r.page_count() == 0
+
+	// 9f (Rev H1 + Adv B1): Interrupted destroy_pages() on a REACHABLE tree page (and on a
+	//     fenced-published leaf) -> sibling allocates freed PageId as its own valid .index_leaf
+	//     -> retry destroy_pages() MUST succeed WITHOUT freeing sibling's reallocated leaf!
+	mut pg_r9f := make_mem_pager(512, 64)!
+	defer {
+		pg_r9f.destroy()
+	}
+	mut bt_a9f := create_bplus_tree(mut pg_r9f, cfg)!
+	defer {
+		bt_a9f.destroy()
+	}
+	for i in 0 .. 20 {
+		k := make_seq_key4(i)
+		v := make_seq_val48(i)
+		bt_a9f.insert(mut pg_r9f, k, v)!
+		unsafe {
+			k.free()
+			v.free()
+		}
+	}
+	assert bt_a9f.height() >= 2
+	mut bt_b9f := create_bplus_tree(mut pg_r9f, cfg)!
+	defer {
+		bt_b9f.destroy()
+	}
+	// Fail destroy_pages() on 2nd free_page write (after freeing one reachable leaf of bt_a9f).
+	pg_r9f.set_fault(pages.FaultSpec{
+		kind:      .io_write_error
+		lifetime:  .one_shot
+		after_ops: 2
+	})!
+	if _ := bt_a9f.destroy_pages(mut pg_r9f) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_io_failed
+		errors.destroy_error(err)
+	}
+	pg_r9f.clear_fault()
+	// Sibling bt_b9f allocates its root .index_leaf right at the freed PageId!
+	bt_b9f.put(mut pg_r9f, k_sib, v_sib)!
+	// Retrying bt_a9f.destroy_pages() MUST finish cleanly while leaving bt_b9f 100% intact!
+	bt_a9f.destroy_pages(mut pg_r9f)!
+	mut g_b9f := bt_b9f.get(mut pg_r9f, k_sib)!
+	assert g_b9f.is_found() && pages.equal_bytes(g_b9f.value_view(), v_sib)
+	g_b9f.destroy()
+
+	// Fenced-published reachable leaf case (Adv B1 exact scenario):
+	mut pg_f9f := make_mem_pager(512, 32)!
+	defer {
+		pg_f9f.destroy()
+	}
+	mut bt_f9a := create_bplus_tree(mut pg_f9f, cfg)!
+	defer {
+		bt_f9a.destroy()
+	}
+	mut bt_f9b := create_bplus_tree(mut pg_f9f, cfg)!
+	defer {
+		bt_f9b.destroy()
+	}
+	// Fence empty bt_f9a with 84B late torn write (publishes valid leaf on alt meta slot).
+	pg_f9f.set_fault(pages.FaultSpec{
+		kind:       .torn_write
+		lifetime:   .one_shot
+		after_ops:  3
+		torn_bytes: 84
+	})!
+	if _ := bt_f9a.put(mut pg_f9f, k1, v_sib) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_io_failed
+		errors.destroy_error(err)
+	}
+	pg_f9f.clear_fault()
+	assert bt_f9a.fenced
+	// Interrupt destroy_pages() on 2nd free (after freeing the published leaf, before meta slots).
+	pg_f9f.set_fault(pages.FaultSpec{
+		kind:      .io_write_error
+		lifetime:  .one_shot
+		after_ops: 2
+	})!
+	if _ := bt_f9a.destroy_pages(mut pg_f9f) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_io_failed
+		errors.destroy_error(err)
+	}
+	pg_f9f.clear_fault()
+	bt_f9b.put(mut pg_f9f, k_sib, v_sib)!
+	bt_f9a.destroy_pages(mut pg_f9f)!
+	mut g_f9b := bt_f9b.get(mut pg_f9f, k_sib)!
+	assert g_f9b.is_found() && pages.equal_bytes(g_f9b.value_view(), v_sib)
+	g_f9b.destroy()
+
+	// 9g (Adv B2): Crash-dead gen-2 slot referencing unallocated leaf on empty gen-1 tree ->
+	//     open_bplus_tree scrubs the dead slot -> sibling later allocates that exact PageId as
+	//     .index_leaf -> BOTH range() on recovered handle AND fresh open_bplus_tree stay empty!
+	mut pg_b2c := make_mem_pager(512, 32)!
+	defer {
+		pg_b2c.destroy()
+	}
+	mut bt_b2c := create_bplus_tree(mut pg_b2c, cfg)!
+	b2c_meta := bt_b2c.meta_page_id()
+	b2c_alt := bt_b2c.alt_meta_id
+	bt_b2c.destroy()
+	dead_leaf_pid := pages.new_page_id(5)!
+	dead_gen2 := BTreeMeta{
+		root_id:         dead_leaf_pid
+		alt_meta_id:     b2c_alt
+		primary_meta_id: b2c_meta
+		entry_count:     1
+		generation:      2
+		height:          1
+	}
+	write_meta_page(mut pg_b2c, b2c_alt, dead_gen2)!
+	mut bt_b2c_rec := open_bplus_tree(mut pg_b2c, b2c_meta, cfg)!
+	defer {
+		bt_b2c_rec.destroy()
+	}
+	assert bt_b2c_rec.generation() == 1
+	assert bt_b2c_rec.len() == 0
+	// Sibling allocates meta pages 3, 4 and root leaf at PageId 5 (the exact old dead root)!
+	mut bt_b2c_sib := create_bplus_tree(mut pg_b2c, cfg)!
+	defer {
+		bt_b2c_sib.destroy()
+	}
+	bt_b2c_sib.put(mut pg_b2c, k_sib, v_sib)!
+	assert bt_b2c_sib.root_page_id() == dead_leaf_pid
+	// Neither range() on recovered handle nor a fresh reopen may expose sibling entries!
+	mut cur_b2c := bt_b2c_rec.range(mut pg_b2c, unbounded_bound(), unbounded_bound())!
+	defer {
+		cur_b2c.destroy()
+	}
+	mut eb2c, okb2c := cur_b2c.next(mut pg_b2c)!
+	assert !okb2c
+	eb2c.destroy()
+	mut bt_b2c_re2 := open_bplus_tree(mut pg_b2c, b2c_meta, cfg)!
+	defer {
+		bt_b2c_re2.destroy()
+	}
+	assert bt_b2c_re2.generation() == 1
+	assert bt_b2c_re2.len() == 0
+
+	// 9h (Adv H1): Live handle put() after alt_meta_id is freed MUST fail closed immediately
+	//     with err_corrupt_index instead of allocating root into alt_meta_id and overwriting it!
+	mut pg_h1l := make_mem_pager(512, 16)!
+	defer {
+		pg_h1l.destroy()
+	}
+	mut bt_h1l := create_bplus_tree(mut pg_h1l, cfg)!
+	defer {
+		bt_h1l.destroy()
+	}
+	pg_h1l.free_page(bt_h1l.alt_meta_id)!
+	if _ := bt_h1l.put(mut pg_h1l, k1, v_sib) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_index
+		errors.destroy_error(err)
+	}
+
+	// 9i (Adv H2): Primary slot overwritten with valid .data_page while adjacent alt slot is
+	//     intact MUST fail closed on open_bplus_tree (never fall back and adopt .data_page)!
+	mut pg_h2p := make_mem_pager(512, 16)!
+	defer {
+		pg_h2p.destroy()
+	}
+	mut bt_h2p := create_bplus_tree(mut pg_h2p, cfg)!
+	h2p_meta := bt_h2p.meta_page_id()
+	bt_h2p.destroy()
+	mut data_pg := pages.new_page(h2p_meta, .data_page, 512)!
+	defer {
+		data_pg.destroy()
+	}
+	data_pg.set_payload(v_sib, 1)!
+	pg_h2p.write_page(&data_pg)!
+	if mut bt_h2p_bad := open_bplus_tree(mut pg_h2p, h2p_meta, cfg) {
+		bt_h2p_bad.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_index
+		errors.destroy_error(err)
+	}
+
+	// 9j (Adv H3): Noncontiguous meta slots (A=1, unrelated=2, B=3) + EMPTY-TO-NONEMPTY
+	//     first put() hitting 80B torn primary mirror write under .none_checksum -> fresh
+	//     open_bplus_tree MUST still extract alt_meta_id hint and recover committed gen 2 from B!
+	mut pg_h3e := pages.open_memory(pages.PagerConfig{
+		page_size:    512
+		max_pages:    32
+		durability:   .memory_only
+		checksum:     .none_checksum
+		zero_on_free: true
+	})!
+	defer {
+		pg_h3e.destroy()
+	}
+	pa3 := pg_h3e.allocate_page(.meta_page)!
+	_ = pg_h3e.allocate_page(.data_page)!
+	pb3 := pg_h3e.allocate_page(.meta_page)!
+	assert pb3.raw() == pa3.raw() + 2
+	write_meta_page(mut pg_h3e, pa3, BTreeMeta{
+		root_id:         pages.PageId{}
+		alt_meta_id:     pb3
+		primary_meta_id: pa3
+		entry_count:     0
+		generation:      1
+		height:          0
+	})!
+	write_meta_page(mut pg_h3e, pb3, BTreeMeta{
+		root_id:         pages.PageId{}
+		alt_meta_id:     pb3
+		primary_meta_id: pa3
+		entry_count:     0
+		generation:      0
+		height:          0
+	})!
+	mut bt_h3e := open_bplus_tree(mut pg_h3e, pa3, cfg)!
+	defer {
+		bt_h3e.destroy()
+	}
+	// First put (gen 1 -> gen 2, target = alt B, mirror = primary A):
+	// Writes: 1) alloc leaf, 2) write leaf, 3) write alt B (succeeds!), 4) mirror primary A (TORN 80B!).
+	pg_h3e.set_fault(pages.FaultSpec{
+		kind:       .torn_write
+		lifetime:   .one_shot
+		after_ops:  4
+		torn_bytes: 80
+	})!
+	if _ := bt_h3e.put(mut pg_h3e, k1, v_sib) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_io_failed
+		errors.destroy_error(err)
+	}
+	pg_h3e.clear_fault()
+	mut bt_h3e_re := open_bplus_tree(mut pg_h3e, pa3, cfg)!
+	defer {
+		bt_h3e_re.destroy()
+	}
+	assert bt_h3e_re.generation() == 2
+	assert bt_h3e_re.alt_meta_id == pb3
+	mut gh3e := bt_h3e_re.get(mut pg_h3e, k1)!
+	assert gh3e.is_found() && pages.equal_bytes(gh3e.value_view(), v_sib)
+	gh3e.destroy()
+
+	// 9k (Adv M1): Failed post-commit free_superseded_pages (one-shot io_write_error on old-leaf
+	//     free during height-1 update) retains old leaf in fenced_allocs so destroy_pages()
+	//     reclaims ALL pages (page_count == 0)!
+	mut pg_m1s := make_mem_pager(512, 16)!
+	defer {
+		pg_m1s.destroy()
+	}
+	mut bt_m1s := create_bplus_tree(mut pg_m1s, cfg)!
+	defer {
+		bt_m1s.destroy()
+	}
+	bt_m1s.put(mut pg_m1s, k1, v_sib)!
+	// Writes on height-1 update: 1) alloc new leaf, 2) write new leaf, 3) write target_meta,
+	// 4) free_superseded_pages(old leaf -> FAULT!), 5) mirror other_meta (succeeds!).
+	pg_m1s.set_fault(pages.FaultSpec{
+		kind:      .io_write_error
+		lifetime:  .one_shot
+		after_ops: 4
+	})!
+	bt_m1s.put(mut pg_m1s, k2, v_sib)!
+	assert bt_m1s.fenced_allocs.len == 1
+	bt_m1s.destroy_pages(mut pg_m1s)!
+	assert pg_m1s.page_count() == 0
+
+	// 9l (Adv L1): Two DISTINCT leaf PageIds with descending/equal boundary keys ->
+	//     RangeCursor.next() fails closed with err_corrupt_index and preserves position on retry!
+	mut pg_ord := make_mem_pager(512, 16)!
+	defer {
+		pg_ord.destroy()
+	}
+	om1 := pg_ord.allocate_page(.meta_page)!
+	om2 := pg_ord.allocate_page(.meta_page)!
+	oroot := pg_ord.allocate_page(.index_internal)!
+	ol1 := pg_ord.allocate_page(.index_leaf)!
+	ol2 := pg_ord.allocate_page(.index_leaf)!
+	mut l1_ents := [LeafEntry{
+		key: clone_bytes(k2)
+		val: clone_bytes(v_sib)
+	}]
+	defer {
+		l1_ents[0].destroy()
+		unsafe { l1_ents.free() }
+	}
+	mut l2_ents := [LeafEntry{
+		key: clone_bytes(k1)
+		val: clone_bytes(v_sib)
+	}]
+	defer {
+		l2_ents[0].destroy()
+		unsafe { l2_ents.free() }
+	}
+	l1_pay := encode_leaf_payload(l1_ents)!
+	l2_pay := encode_leaf_payload(l2_ents)!
+	defer {
+		unsafe {
+			l1_pay.free()
+			l2_pay.free()
+		}
+	}
+	mut ol1_pg := pages.new_page(ol1, .index_leaf, 512)!
+	mut ol2_pg := pages.new_page(ol2, .index_leaf, 512)!
+	defer {
+		ol1_pg.destroy()
+		ol2_pg.destroy()
+	}
+	ol1_pg.set_payload(l1_pay, 2)!
+	ol2_pg.set_payload(l2_pay, 2)!
+	pg_ord.write_page(&ol1_pg)!
+	pg_ord.write_page(&ol2_pg)!
+	mut ord_children := [ol1, ol2]
+	mut ord_sep := clone_bytes(k2)
+	mut ord_keys := [SepKey{
+		data: ord_sep
+	}]
+	defer {
+		unsafe {
+			ord_children.free()
+			ord_keys.free()
+			ord_sep.free()
+		}
+	}
+	ord_ipay := encode_internal_payload(ord_children, ord_keys)!
+	defer {
+		unsafe { ord_ipay.free() }
+	}
+	mut oroot_pg := pages.new_page(oroot, .index_internal, 512)!
+	defer {
+		oroot_pg.destroy()
+	}
+	oroot_pg.set_payload(ord_ipay, 2)!
+	pg_ord.write_page(&oroot_pg)!
+	ord_meta := BTreeMeta{
+		root_id:         oroot
+		alt_meta_id:     om2
+		primary_meta_id: om1
+		entry_count:     2
+		generation:      2
+		height:          2
+	}
+	write_meta_page(mut pg_ord, om1, ord_meta)!
+	write_meta_page(mut pg_ord, om2, ord_meta)!
+	mut bt_ord := open_bplus_tree(mut pg_ord, om1, cfg)!
+	defer {
+		bt_ord.destroy()
+	}
+	mut cur_ord := bt_ord.range(mut pg_ord, unbounded_bound(), unbounded_bound())!
+	defer {
+		cur_ord.destroy()
+	}
+	mut eo0, okeo0 := cur_ord.next(mut pg_ord)!
+	assert okeo0 && pages.equal_bytes(eo0.key_view(), k2)
+	eo0.destroy()
+	// Advancing to distinct leaf ol2 (key 'a1' < 'b2') must fail closed and stay at same position on retry!
+	for _ in 0 .. 2 {
+		if mut eo1, _ := cur_ord.next(mut pg_ord) {
+			eo1.destroy()
+			assert false
+		} else {
+			assert errors.code_of(err) == err_corrupt_index
+			errors.destroy_error(err)
+		}
+	}
+
+	// R10 (Final Astra regressions):
+	// 10a (B1): Under .none_checksum, after committed gen 2 in alt B and failed mirror write on
+	//      primary A (still gen 1), a one-shot .corrupt_byte flipping alt B's root_id into an
+	//      unallocated ID during open_bplus_tree() MUST NOT scrub/destroy committed gen 2!
+	mut pg_10a := pages.open_memory(pages.PagerConfig{
+		page_size:    512
+		max_pages:    32
+		durability:   .memory_only
+		checksum:     .none_checksum
+		zero_on_free: true
+	})!
+	defer {
+		pg_10a.destroy()
+	}
+	mut bt_10a := create_bplus_tree(mut pg_10a, cfg)!
+	defer {
+		bt_10a.destroy()
+	}
+	// Writes on first put (gen 2 -> alt B): 1) alloc leaf, 2) write leaf, 3) write alt B, 4) mirror primary A (FAULT!).
+	pg_10a.set_fault(pages.FaultSpec{
+		kind:      .io_write_error
+		lifetime:  .one_shot
+		after_ops: 4
+	})!
+	if _ := bt_10a.put(mut pg_10a, k1, v_sib) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_io_failed
+		errors.destroy_error(err)
+	}
+	pg_10a.clear_fault()
+	// Arm one-shot corrupt_byte on read #2 (alt B) flipping root_id byte (offset 32+8 = 40) to an unallocated id!
+	pg_10a.set_fault(pages.FaultSpec{
+		kind:           .corrupt_byte
+		lifetime:       .one_shot
+		after_ops:      2
+		corrupt_offset: 40
+		corrupt_mask:   0x10
+	})!
+	mut bt_10a_re := open_bplus_tree(mut pg_10a, bt_10a.meta_page_id(), cfg)!
+	defer {
+		bt_10a_re.destroy()
+	}
+	pg_10a.clear_fault()
+	// Committed gen 2 MUST survive (NOT scrubbed back to empty gen 1)!
+	assert bt_10a_re.generation() == 2
+	assert bt_10a_re.len() == 1
+	mut g10a := bt_10a_re.get(mut pg_10a, k1)!
+	assert g10a.is_found() && pages.equal_bytes(g10a.value_view(), v_sib)
+	g10a.destroy()
+
+	// 10a-2 (M1): Same one-shot .corrupt_byte hitting BTM0 magic (offset 32) under .crc32c after
+	//       failed mirror write MUST ALSO retry cleanly and recover committed gen 2!
+	mut pg_10ac := make_mem_pager(512, 32)!
+	defer {
+		pg_10ac.destroy()
+	}
+	mut bt_10ac := create_bplus_tree(mut pg_10ac, cfg)!
+	defer {
+		bt_10ac.destroy()
+	}
+	pg_10ac.set_fault(pages.FaultSpec{
+		kind:      .io_write_error
+		lifetime:  .one_shot
+		after_ops: 4
+	})!
+	if _ := bt_10ac.put(mut pg_10ac, k1, v_sib) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_io_failed
+		errors.destroy_error(err)
+	}
+	pg_10ac.clear_fault()
+	pg_10ac.set_fault(pages.FaultSpec{
+		kind:           .corrupt_byte
+		lifetime:       .one_shot
+		after_ops:      2
+		corrupt_offset: 32
+		corrupt_mask:   0xff
+	})!
+	mut bt_10ac_re := open_bplus_tree(mut pg_10ac, bt_10ac.meta_page_id(), cfg)!
+	defer {
+		bt_10ac_re.destroy()
+	}
+	pg_10ac.clear_fault()
+	assert bt_10ac_re.generation() == 2
+	assert bt_10ac_re.len() == 1
+
+	// 10b (B2): Pre-planning ABA destroy_pages — two handles opened on Tree 1; Handle 2 destroys
+	//      Tree 1; Tree 2 reuses the exact same meta & root slots; stale Handle 1 calls
+	//      destroy_pages() -> MUST fail closed BEFORE collecting/freeing Tree 2's root!
+	mut pg_10b := make_mem_pager(512, 32)!
+	defer {
+		pg_10b.destroy()
+	}
+	mut bt_10b_1 := create_bplus_tree(mut pg_10b, cfg)!
+	defer {
+		bt_10b_1.destroy()
+	}
+	bt_10b_1.put(mut pg_10b, k1, v_sib)!
+	mut bt_10b_2 := open_bplus_tree(mut pg_10b, bt_10b_1.meta_page_id(), cfg)!
+	bt_10b_2.destroy_pages(mut pg_10b)!
+	assert pg_10b.page_count() == 0
+	mut bt_10b_new := create_bplus_tree(mut pg_10b, cfg)!
+	defer {
+		bt_10b_new.destroy()
+	}
+	bt_10b_new.put(mut pg_10b, k2, v_sib)!
+	assert bt_10b_new.meta_page_id() == bt_10b_1.meta_page_id()
+	assert bt_10b_new.root_page_id() == bt_10b_1.root_page_id()
+	if _ := bt_10b_1.destroy_pages(mut pg_10b) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_index
+		errors.destroy_error(err)
+	}
+	// Tree 2's meta and root MUST remain 100% intact!
+	mut g10b := bt_10b_new.get(mut pg_10b, k2)!
+	assert g10b.is_found() && pages.equal_bytes(g10b.value_view(), v_sib)
+	g10b.destroy()
+
+	// 10c (H3): Two handles opened on the same empty tree; Handle 1 inserts k1 (gen 2);
+	//      stale Handle 2 attempting insert(k2) MUST fail closed with err_cursor_invalidated
+	//      instead of silently overwriting Handle 1's committed root!
+	mut pg_10c := make_mem_pager(512, 32)!
+	defer {
+		pg_10c.destroy()
+	}
+	mut bt_10c_1 := create_bplus_tree(mut pg_10c, cfg)!
+	defer {
+		bt_10c_1.destroy()
+	}
+	mut bt_10c_2 := open_bplus_tree(mut pg_10c, bt_10c_1.meta_page_id(), cfg)!
+	defer {
+		bt_10c_2.destroy()
+	}
+	bt_10c_1.insert(mut pg_10c, k1, v_sib)!
+	if _ := bt_10c_2.insert(mut pg_10c, k2, v_sib) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_cursor_invalidated
+		errors.destroy_error(err)
+	}
+	if _ := bt_10c_2.destroy_pages(mut pg_10c) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_cursor_invalidated
+		errors.destroy_error(err)
+	}
+	mut g10c := bt_10c_1.get(mut pg_10c, k1)!
+	assert g10c.is_found() && pages.equal_bytes(g10c.value_view(), v_sib)
+	g10c.destroy()
+
+	// 10d (H4): Noncontiguous alt-slot recovery under .crc32c! Primary A=1, unrelated=2, Alt B=3;
+	//      first put commits gen 2 to Alt B, then primary A mirror suffers 40B torn write (CRC fail)
+	//      -> fresh open_bplus_tree locates reciprocal Alt B via cold scan and recovers gen 2!
+	mut pg_10d := make_mem_pager(512, 32)!
+	defer {
+		pg_10d.destroy()
+	}
+	pa_d := pg_10d.allocate_page(.meta_page)!
+	_ = pg_10d.allocate_page(.data_page)!
+	pb_d := pg_10d.allocate_page(.meta_page)!
+	assert pb_d.raw() == pa_d.raw() + 2
+	write_meta_page(mut pg_10d, pa_d, BTreeMeta{
+		root_id:         pages.PageId{}
+		alt_meta_id:     pb_d
+		primary_meta_id: pa_d
+		entry_count:     0
+		generation:      1
+		height:          0
+	})!
+	write_meta_page(mut pg_10d, pb_d, BTreeMeta{
+		root_id:         pages.PageId{}
+		alt_meta_id:     pb_d
+		primary_meta_id: pa_d
+		entry_count:     0
+		generation:      0
+		height:          0
+	})!
+	mut bt_10d := open_bplus_tree(mut pg_10d, pa_d, cfg)!
+	defer {
+		bt_10d.destroy()
+	}
+	pg_10d.set_fault(pages.FaultSpec{
+		kind:       .torn_write
+		lifetime:   .one_shot
+		after_ops:  4
+		torn_bytes: 40
+	})!
+	if _ := bt_10d.put(mut pg_10d, k1, v_sib) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_io_failed
+		errors.destroy_error(err)
+	}
+	pg_10d.clear_fault()
+	mut bt_10d_re := open_bplus_tree(mut pg_10d, pa_d, cfg)!
+	defer {
+		bt_10d_re.destroy()
+	}
+	assert bt_10d_re.generation() == 2
+	assert bt_10d_re.alt_meta_id == pb_d
+	mut g10d := bt_10d_re.get(mut pg_10d, k1)!
+	assert g10d.is_found() && pages.equal_bytes(g10d.value_view(), v_sib)
+	g10d.destroy()
+
+	// 10e (M5): Closed pager MUST return err_closed on normal BPlusTree ops AND on interrupted
+	//      destroy_pages() retry (preserving destroy_plan instead of silently returning ok)!
+	mut pg_10e := make_mem_pager(512, 32)!
+	defer {
+		pg_10e.destroy()
+	}
+	mut bt_10e := create_bplus_tree(mut pg_10e, cfg)!
+	defer {
+		bt_10e.destroy()
+	}
+	bt_10e.put(mut pg_10e, k1, v_sib)!
+	// Normal op on closed pager returns err_closed (not err_corrupt_index).
+	mut pg_10e2 := make_mem_pager(512, 16)!
+	defer {
+		pg_10e2.destroy()
+	}
+	mut bt_10e2 := create_bplus_tree(mut pg_10e2, cfg)!
+	defer {
+		bt_10e2.destroy()
+	}
+	pg_10e2.close()!
+	if _ := bt_10e2.put(mut pg_10e2, k1, v_sib) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_closed
+		errors.destroy_error(err)
+	}
+	// Interrupted destroy_pages followed by close() MUST return err_closed and keep destroy_plan!
+	pg_10e.set_fault(pages.FaultSpec{
+		kind:      .io_write_error
+		lifetime:  .one_shot
+		after_ops: 2
+	})!
+	if _ := bt_10e.destroy_pages(mut pg_10e) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_io_failed
+		errors.destroy_error(err)
+	}
+	pg_10e.clear_fault()
+	plan_len_before_close := bt_10e.destroy_plan.len
+	assert plan_len_before_close > 0
+	pg_10e.close()!
+	if _ := bt_10e.destroy_pages(mut pg_10e) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_closed
+		errors.destroy_error(err)
+	}
+	assert bt_10e.destroy_plan.len == plan_len_before_close
+
+	// 10f: Stale handle get(), stale fenced destroy_pages(), consumed one-shot fault in range(),
+	//      and sticky-fault refusal on dead-slot open_bplus_tree().
+	// 10f-1: Stale handle get() fails closed with err_cursor_invalidated even if sibling reuses old root.
+	mut pg_10f := make_mem_pager(512, 32)!
+	defer {
+		pg_10f.destroy()
+	}
+	mut bt_10f_1 := create_bplus_tree(mut pg_10f, cfg)!
+	defer {
+		bt_10f_1.destroy()
+	}
+	bt_10f_1.put(mut pg_10f, k1, v_sib)!
+	mut bt_10f_stale := open_bplus_tree(mut pg_10f, bt_10f_1.meta_page_id(), cfg)!
+	defer {
+		bt_10f_stale.destroy()
+	}
+	bt_10f_1.put(mut pg_10f, k2, v_sib)!
+	mut bt_10f_sib := create_bplus_tree(mut pg_10f, cfg)!
+	defer {
+		bt_10f_sib.destroy()
+	}
+	bt_10f_sib.put(mut pg_10f, k_sib, v_sib)!
+	if mut g_st := bt_10f_stale.get(mut pg_10f, k1) {
+		g_st.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_cursor_invalidated
+		errors.destroy_error(err)
+	}
+
+	// 10f-2: Stale fenced handle destroy_pages() fails closed after reopened handle supersedes root
+	//        and sibling reuses the old root PageId (sibling remains intact!).
+	mut pg_10f2 := make_mem_pager(512, 32)!
+	defer {
+		pg_10f2.destroy()
+	}
+	mut bt_f2 := create_bplus_tree(mut pg_10f2, cfg)!
+	defer {
+		bt_f2.destroy()
+	}
+	bt_f2.put(mut pg_10f2, k1, v_sib)!
+	// Fence bt_f2 on 2nd put via 84B late torn write (leaves old root in bt_f2.root_id).
+	pg_10f2.set_fault(pages.FaultSpec{
+		kind:       .torn_write
+		lifetime:   .one_shot
+		after_ops:  3
+		torn_bytes: 84
+	})!
+	if _ := bt_f2.put(mut pg_10f2, k2, v_sib) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_io_failed
+		errors.destroy_error(err)
+	}
+	pg_10f2.clear_fault()
+	assert bt_f2.fenced
+	// Reopen, mutate twice (freeing superseded root + advancing generation > bt_f2.generation + 1).
+	mut bt_f2_live := open_bplus_tree(mut pg_10f2, bt_f2.meta_page_id(), cfg)!
+	defer {
+		bt_f2_live.destroy()
+	}
+	bt_f2_live.put(mut pg_10f2, k3, v_sib)!
+	mut bt_f2_sib := create_bplus_tree(mut pg_10f2, cfg)!
+	defer {
+		bt_f2_sib.destroy()
+	}
+	bt_f2_sib.put(mut pg_10f2, k_sib, v_sib)!
+	if _ := bt_f2.destroy_pages(mut pg_10f2) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_cursor_invalidated
+		errors.destroy_error(err)
+	}
+	mut gf2_sib := bt_f2_sib.get(mut pg_10f2, k_sib)!
+	assert gf2_sib.is_found() && pages.equal_bytes(gf2_sib.value_view(), v_sib)
+	gf2_sib.destroy()
+
+	// 10f-3: Consumed one-shot .corrupt_byte in range() hiding committed non-empty alt slot MUST
+	//        retry cleanly instead of constructing a false empty done=true cursor!
+	mut pg_10f3 := make_mem_pager(512, 32)!
+	defer {
+		pg_10f3.destroy()
+	}
+	mut bt_10f3 := create_bplus_tree(mut pg_10f3, cfg)!
+	defer {
+		bt_10f3.destroy()
+	}
+	mut bt_10f3_h2 := open_bplus_tree(mut pg_10f3, bt_10f3.meta_page_id(), cfg)!
+	defer {
+		bt_10f3_h2.destroy()
+	}
+	// Commit gen 2 to alt B, fail primary A mirror -> primary A is empty gen 1, alt B is gen 2 (1 key).
+	pg_10f3.set_fault(pages.FaultSpec{
+		kind:      .io_write_error
+		lifetime:  .one_shot
+		after_ops: 4
+	})!
+	if _ := bt_10f3.put(mut pg_10f3, k1, v_sib) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_io_failed
+		errors.destroy_error(err)
+	}
+	pg_10f3.clear_fault()
+	// Arm one-shot corrupt_byte on read #2 (alt B) before calling range() on handle 2!
+	pg_10f3.set_fault(pages.FaultSpec{
+		kind:           .corrupt_byte
+		lifetime:       .one_shot
+		after_ops:      2
+		corrupt_offset: 32
+		corrupt_mask:   0xff
+	})!
+	mut cur_10f3 := bt_10f3_h2.range(mut pg_10f3, unbounded_bound(), unbounded_bound())!
+	defer {
+		cur_10f3.destroy()
+	}
+	pg_10f3.clear_fault()
+	mut e10f3, ok10f3 := cur_10f3.next(mut pg_10f3)!
+	assert ok10f3 && pages.equal_bytes(e10f3.key_view(), k1)
+	e10f3.destroy()
+
+	// 10f-4: Sticky read fault on genuine crash-dead slot refuses open_bplus_tree (fail-closed)
+	//        instead of returning a handle with an unscrubbed dead slot!
+	mut pg_10f4 := make_mem_pager(512, 32)!
+	defer {
+		pg_10f4.destroy()
+	}
+	mut bt_10f4 := create_bplus_tree(mut pg_10f4, cfg)!
+	m10f4 := bt_10f4.meta_page_id()
+	a10f4 := bt_10f4.alt_meta_id
+	bt_10f4.destroy()
+	write_meta_page(mut pg_10f4, a10f4, BTreeMeta{
+		root_id:         pages.new_page_id(9)!
+		alt_meta_id:     a10f4
+		primary_meta_id: m10f4
+		entry_count:     1
+		generation:      2
+		height:          1
+	})!
+	pg_10f4.set_fault(pages.FaultSpec{
+		kind:           .corrupt_byte
+		lifetime:       .sticky
+		after_ops:      99
+		corrupt_offset: 32
+		corrupt_mask:   0x01
+	})!
+	if mut bt_10f4_bad := open_bplus_tree(mut pg_10f4, m10f4, cfg) {
+		bt_10f4_bad.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_io_failed
+		errors.destroy_error(err)
+	}
+	pg_10f4.clear_fault()
+
+	// 10g-1 (Rev M-1 + Astra B2): Remove-last-entry commits empty gen G then mirror write fails
+	//        (fencing handle with has_fenced_pending == false); reopened handle inserts k2 at G+1;
+	//        stale fenced handle's destroy_pages() MUST reject with err_cursor_invalidated!
+	mut pg_10g1 := make_mem_pager(512, 32)!
+	defer {
+		pg_10g1.destroy()
+	}
+	mut bt_10g1 := create_bplus_tree(mut pg_10g1, cfg)!
+	defer {
+		bt_10g1.destroy()
+	}
+	bt_10g1.put(mut pg_10g1, k1, v_sib)!
+	// Writes during remove of sole key: 1) write target_meta, 2) free old leaf, 3) mirror other_meta (FAULT!).
+	pg_10g1.set_fault(pages.FaultSpec{
+		kind:      .io_write_error
+		lifetime:  .one_shot
+		after_ops: 3
+	})!
+	if _ := bt_10g1.remove(mut pg_10g1, k1) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_io_failed
+		errors.destroy_error(err)
+	}
+	pg_10g1.clear_fault()
+	assert bt_10g1.fenced
+	mut bt_10g1_re := open_bplus_tree(mut pg_10g1, bt_10g1.meta_page_id(), cfg)!
+	defer {
+		bt_10g1_re.destroy()
+	}
+	bt_10g1_re.put(mut pg_10g1, k2, v_sib)!
+	if _ := bt_10g1.destroy_pages(mut pg_10g1) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_cursor_invalidated
+		errors.destroy_error(err)
+	}
+	mut g10g1 := bt_10g1_re.get(mut pg_10g1, k2)!
+	assert g10g1.is_found() && pages.equal_bytes(g10g1.value_view(), v_sib)
+	g10g1.destroy()
+
+	// 10g-2 (Astra H3): Sticky .corrupt_byte hiding committed non-empty alt slot while primary
+	//        stays at old empty gen 1 MUST fail closed with err_io_failed on open_bplus_tree()
+	//        and range() (never silently accept stale empty gen 1)!
+	mut pg_10g2 := make_mem_pager(512, 32)!
+	defer {
+		pg_10g2.destroy()
+	}
+	mut bt_10g2 := create_bplus_tree(mut pg_10g2, cfg)!
+	defer {
+		bt_10g2.destroy()
+	}
+	mut bt_10g2_h2 := open_bplus_tree(mut pg_10g2, bt_10g2.meta_page_id(), cfg)!
+	defer {
+		bt_10g2_h2.destroy()
+	}
+	pg_10g2.set_fault(pages.FaultSpec{
+		kind:      .io_write_error
+		lifetime:  .one_shot
+		after_ops: 4
+	})!
+	if _ := bt_10g2.put(mut pg_10g2, k1, v_sib) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_io_failed
+		errors.destroy_error(err)
+	}
+	pg_10g2.clear_fault()
+	assert bt_10g2.fenced
+	assert bt_10g2.generation() == 2
+	pg_10g2.set_fault(pages.FaultSpec{
+		kind:           .corrupt_byte
+		lifetime:       .sticky
+		after_ops:      2
+		corrupt_offset: 32
+		corrupt_mask:   0xff
+	})!
+	if mut bt_bad_s := open_bplus_tree(mut pg_10g2, bt_10g2.meta_page_id(), cfg) {
+		bt_bad_s.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_io_failed
+		errors.destroy_error(err)
+	}
+	pg_10g2.set_fault(pages.FaultSpec{
+		kind:           .corrupt_byte
+		lifetime:       .sticky
+		after_ops:      2
+		corrupt_offset: 32
+		corrupt_mask:   0xff
+	})!
+	if mut cur_bad_s := bt_10g2_h2.range(mut pg_10g2, unbounded_bound(), unbounded_bound()) {
+		cur_bad_s.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_io_failed
+		errors.destroy_error(err)
+	}
+	pg_10g2.clear_fault()
+
+	// 10g-3 (Astra H4): Freeing and reallocating a height-1 root page as a replacement leaf
+	//        without changing meta generation MUST be rejected by range() with err_cursor_invalidated!
+	mut pg_10g3 := make_mem_pager(512, 32)!
+	defer {
+		pg_10g3.destroy()
+	}
+	mut bt_10g3 := create_bplus_tree(mut pg_10g3, cfg)!
+	defer {
+		bt_10g3.destroy()
+	}
+	bt_10g3.put(mut pg_10g3, k1, v_sib)!
+	old_r3 := bt_10g3.root_page_id()
+	pg_10g3.free_page(old_r3)!
+	pg_10g3.ensure_allocated(old_r3, .index_leaf)!
+	mut r3_ents := [LeafEntry{
+		key: clone_bytes(k_sib)
+		val: clone_bytes(v_sib)
+	}]
+	defer {
+		r3_ents[0].destroy()
+		unsafe { r3_ents.free() }
+	}
+	r3_pay := encode_leaf_payload(r3_ents)!
+	defer {
+		unsafe { r3_pay.free() }
+	}
+	mut r3_pg := pages.new_page(old_r3, .index_leaf, 512)!
+	defer {
+		r3_pg.destroy()
+	}
+	r3_pg.set_payload(r3_pay, bt_10g3.generation())!
+	pg_10g3.write_page(&r3_pg)!
+	if mut cur_r3_bad := bt_10g3.range(mut pg_10g3, unbounded_bound(), unbounded_bound()) {
+		cur_r3_bad.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_cursor_invalidated
+		errors.destroy_error(err)
+	}
+
+	// 10g-4 (Rev M-1 + Astra MEDIUM): Height-2 remove that collapses root (promoting existing
+	//        child leaf without new allocation) fences on post-meta sync failure under .fsync_data
+	//        -> fenced destroy_pages() MUST accept promoted child in seen and reclaim all pages!
+	mut pg_10g4 := pages.open_memory(pages.PagerConfig{
+		page_size:    512
+		max_pages:    32
+		durability:   .fsync_data
+		checksum:     .crc32c
+		zero_on_free: true
+	})!
+	defer {
+		pg_10g4.destroy()
+	}
+	mut bt_10g4 := create_bplus_tree(mut pg_10g4, sp_cfg)!
+	defer {
+		bt_10g4.destroy()
+	}
+	bt_10g4.put(mut pg_10g4, k1, big_v)!
+	bt_10g4.put(mut pg_10g4, k2, big_v)!
+	bt_10g4.put(mut pg_10g4, k3, big_v)!
+	assert bt_10g4.height() == 2
+	// Left leaf holds sole key k1; removing k1 empties left leaf and collapses height-2 root
+	// directly to the existing right leaf (newly_alloc is empty, so sync #1 is the implicit sync
+	// inside write_meta_page!).
+	pg_10g4.set_fault(pages.FaultSpec{
+		kind:      .io_sync_error
+		lifetime:  .one_shot
+		after_ops: 1
+	})!
+	if _ := bt_10g4.remove(mut pg_10g4, k1) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_io_failed
+		errors.destroy_error(err)
+	}
+	pg_10g4.clear_fault()
+	assert bt_10g4.fenced
+	assert bt_10g4.has_fenced_pending
+	bt_10g4.destroy_pages(mut pg_10g4)!
+	assert pg_10g4.page_count() == 0
+
+	// 10g-5 (Astra HIGH + Rev L-2): Active RangeCursor with sticky .corrupt_byte hiding newer
+	//        published alt slot (while primary A and its gen-3 leaf remain intact) MUST fail
+	//        closed with err_io_failed instead of falling back to stale gen-3 cached leaf!
+	mut pg_10g5 := make_mem_pager(512, 32)!
+	defer {
+		pg_10g5.destroy()
+	}
+	mut bt_10g5 := create_bplus_tree(mut pg_10g5, cfg)!
+	defer {
+		bt_10g5.destroy()
+	}
+	bt_10g5.put(mut pg_10g5, k1, v_sib)!
+	bt_10g5.put(mut pg_10g5, k2, v_sib)!
+	assert bt_10g5.generation() == 3
+	mut cur_10g5 := bt_10g5.range(mut pg_10g5, unbounded_bound(), unbounded_bound())!
+	defer {
+		cur_10g5.destroy()
+	}
+	mut e10g5_0, ok10g5_0 := cur_10g5.next(mut pg_10g5)!
+	assert ok10g5_0
+	e10g5_0.destroy()
+	// Publish gen 4 to alt B while keeping primary A and its gen-3 leaf intact (e.g. crash before
+	// old-leaf reclaim & mirror write).
+	write_meta_page(mut pg_10g5, bt_10g5.alt_meta_id, BTreeMeta{
+		root_id:         bt_10g5.root_page_id()
+		alt_meta_id:     bt_10g5.alt_meta_id
+		primary_meta_id: bt_10g5.meta_id
+		entry_count:     bt_10g5.len() + 1
+		generation:      4
+		height:          bt_10g5.height()
+	})!
+	// Read #1 = primary A, read #2 = gen-3 leaf spine, read #3 = alt B (corrupted by sticky fault!).
+	pg_10g5.set_fault(pages.FaultSpec{
+		kind:           .corrupt_byte
+		lifetime:       .sticky
+		after_ops:      3
+		corrupt_offset: 32
+		corrupt_mask:   0xff
+	})!
+	if mut e10g5_1, _ := cur_10g5.next(mut pg_10g5) {
+		e10g5_1.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_io_failed
+		errors.destroy_error(err)
+	}
+	pg_10g5.clear_fault()
 }

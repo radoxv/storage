@@ -141,6 +141,10 @@ pub fn (p &Pager) page_size() int
 pub fn (p &Pager) durability() DurabilityMode
 pub fn (p &Pager) page_count() u64
 pub fn (p &Pager) alloc_gen(id PageId) u64
+pub fn (p &Pager) write_epoch() u64
+pub fn (p &Pager) has_active_fault() bool
+pub fn (p &Pager) is_file_backed() bool
+pub fn (mut p Pager) is_page_present_on_disk(id PageId) bool
 pub fn (p &Pager) raw_size_bytes() u64
 pub fn (p &Pager) stats() PagerStats
 pub fn (p &Pager) copy_raw_bytes_into(mut dst []u8) !int
