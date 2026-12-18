@@ -684,8 +684,17 @@ mut:
 	reads           u64
 	writes          u64
 	syncs           u64
+	write_epoch     u64
 	closed          bool
 	initialized     bool
+}
+
+fn (mut p Pager) bump_write_epoch() {
+	if p.write_epoch == max_u64 || p.write_epoch == 0 {
+		p.write_epoch = 0
+		return
+	}
+	p.write_epoch++
 }
 
 fn (p &Pager) check_ready() ! {
@@ -853,6 +862,7 @@ pub fn open_file(path string, cfg PagerConfig) !Pager {
 		file_len:    file_sz
 		fd:          fd
 		win_handle:  win_h
+		write_epoch: 1
 		closed:      false
 		initialized: true
 	}
@@ -884,6 +894,7 @@ pub fn open_memory(cfg PagerConfig) !Pager {
 		is_mem:      true
 		mem_buf:     []u8{}
 		scratch:     scratch
+		write_epoch: 1
 		closed:      false
 		initialized: true
 	}
@@ -954,6 +965,7 @@ pub fn open_memory_from_bytes(raw []u8, cfg PagerConfig) !Pager {
 		is_mem:      true
 		mem_buf:     mem
 		scratch:     scratch
+		write_epoch: 1
 		closed:      false
 		initialized: true
 	}
@@ -988,6 +1000,79 @@ pub fn (p &Pager) alloc_gen(id PageId) u64 {
 		return 0
 	}
 	return p.alloc_gens[int(id.raw() - 1)]
+}
+
+// write_epoch returns a strictly monotonic non-zero epoch bumped on every page write, allocation,
+// free, fault configuration change, close, or destroy (0 if uninitialized, closed, or exhausted).
+pub fn (p &Pager) write_epoch() u64 {
+	if !p.initialized || p.closed {
+		return 0
+	}
+	return p.write_epoch
+}
+
+// has_active_fault reports whether a deterministic fault specification is currently armed on p.
+pub fn (p &Pager) has_active_fault() bool {
+	return p.initialized && !p.closed && p.has_fault
+}
+
+fn (p &Pager) stat_backing_size() !u64 {
+	if p.is_mem {
+		return u64(p.mem_buf.len)
+	}
+	$if !windows {
+		return stat_file_size_nix(p.fd)
+	} $else {
+		return stat_file_size_win(p.win_handle)
+	}
+}
+
+// is_page_present_on_disk reports whether slot id currently holds non-free data on backing storage,
+// even if absent from p's local allocation bitmap (e.g., written by another file-backed Pager).
+// Returns false for unallocated in-memory slots, beyond-EOF slots, all-zero slots, and explicit
+// .free_page slots; fails closed (returns true) if OS stat/read errors prevent proving absence.
+pub fn (mut p Pager) is_page_present_on_disk(id PageId) bool {
+	if !p.initialized || p.closed || !id.is_valid() {
+		return false
+	}
+	if p.is_mem {
+		return p.free_map.is_allocated(id)
+	}
+	off := p.page_offset(id) or {
+		errors.destroy_error(err)
+		return true
+	}
+	live_sz := p.stat_backing_size() or {
+		errors.destroy_error(err)
+		return true
+	}
+	if off >= live_sz {
+		return false
+	}
+	if live_sz - off < u64(p.cfg.page_size) {
+		return true
+	}
+	$if !windows {
+		file_pread_exact_nix(p.fd, mut p.scratch, off) or {
+			errors.destroy_error(err)
+			return true
+		}
+	} $else {
+		file_pread_exact_win(p.win_handle, mut p.scratch, off) or {
+			errors.destroy_error(err)
+			return true
+		}
+	}
+	if is_slot_all_zeros(p.scratch)
+		|| is_slot_explicit_free_page(p.scratch, p.cfg.page_size, id, p.cfg.checksum) {
+		return false
+	}
+	return true
+}
+
+// is_file_backed reports whether p is backed by an OS file rather than an in-memory byte buffer.
+pub fn (p &Pager) is_file_backed() bool {
+	return p.initialized && !p.is_mem
 }
 
 // raw_size_bytes returns the current raw byte extent of the backing image.
@@ -1048,6 +1133,7 @@ pub fn (mut p Pager) set_fault(spec FaultSpec) ! {
 	p.fault_read_ops = 0
 	p.fault_write_ops = 0
 	p.fault_sync_ops = 0
+	p.bump_write_epoch()
 }
 
 // clear_fault removes any active fault specification.
@@ -1057,10 +1143,14 @@ pub fn (mut p Pager) clear_fault() {
 	p.fault_read_ops = 0
 	p.fault_write_ops = 0
 	p.fault_sync_ops = 0
+	if p.initialized {
+		p.bump_write_epoch()
+	}
 }
 
 fn (mut p Pager) write_scratch_with_faults(off u64) ! {
 	p.writes++
+	p.bump_write_epoch()
 	p.fault_write_ops++
 	if p.has_fault
 		&& (p.fault.kind == .disk_full || p.fault.kind == .io_write_error || p.fault.kind == .torn_write)
@@ -1112,6 +1202,7 @@ pub fn (mut p Pager) allocate_page(kind PageKind) !PageId {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'page kind must not be unset')
 	}
 	id := p.free_map.allocate()!
+	p.bump_write_epoch()
 	p.write_frame_params(id, kind, 0, []u8{}) or {
 		p.free_map.release(id) or { errors.destroy_error(err) }
 		return err
@@ -1134,6 +1225,7 @@ pub fn (mut p Pager) ensure_allocated(id PageId, kind PageKind) ! {
 		return
 	}
 	p.free_map.mark_allocated(id)!
+	p.bump_write_epoch()
 	p.write_frame_params(id, kind, 0, []u8{}) or {
 		p.free_map.release(id) or { errors.destroy_error(err) }
 		return err
@@ -1151,6 +1243,7 @@ pub fn (mut p Pager) free_page(id PageId) ! {
 		return errors.new_literal(err_double_free, .conflict, 'page is already free')
 	}
 	off := p.page_offset(id)!
+	p.bump_write_epoch()
 	if p.cfg.zero_on_free {
 		for i in 0 .. p.cfg.page_size {
 			p.scratch[i] = 0
@@ -1308,6 +1401,7 @@ pub fn (mut p Pager) close() ! {
 		return
 	}
 	p.closed = true
+	p.bump_write_epoch()
 	if !p.is_mem {
 		$if !windows {
 			if p.fd >= 0 {
@@ -1333,6 +1427,7 @@ pub fn (mut p Pager) destroy() {
 	}
 	p.close() or { errors.destroy_error(err) }
 	p.initialized = false
+	p.write_epoch = 0
 	p.free_map.destroy()
 	if p.alloc_gens.cap > 0 {
 		unsafe { p.alloc_gens.free() }

@@ -212,6 +212,17 @@ $if !windows {
 		return h, u64(li.QuadPart)
 	}
 
+	fn stat_file_size_win(h voidptr) !u64 {
+		mut li := C.LARGE_INTEGER{}
+		if !C.GetFileSizeEx(h, &li) {
+			return errors.new_literal(err_io_failed, .unavailable, 'GetFileSizeEx failed')
+		}
+		if li.QuadPart < 0 {
+			return errors.new_literal(err_io_failed, .unavailable, 'negative file size')
+		}
+		return u64(li.QuadPart)
+	}
+
 	fn file_pread_exact_win(h voidptr, mut dst []u8, offset u64) ! {
 		mut pos := C.LARGE_INTEGER{
 			QuadPart: i64(offset)
