@@ -4,6 +4,10 @@ User-visible changes, newest release first.
 
 ## [Unreleased]
 
+- **DRIFT:** Bind strict read-only journal admission and non-mutation to DRIFT.
+
+- **`storage.journal`:** add `open_file_readonly` for strict, non-mutating inspection of existing journal files.
+
 - **Tooling (`vlint.toml`):** enable `vlint 0.3.6` rules `mem-spawn-stack-addr-leak = "error"` (`vlang/v#35004`) and `mem-uninit-voidptr-hazard = "warn"` (76/76 rules).
 
 ## 0.2.2

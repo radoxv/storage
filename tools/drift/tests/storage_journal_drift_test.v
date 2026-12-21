@@ -47,8 +47,218 @@ fn j_mem_cfg(recovery journal.RecoveryMode, max_rec u64, max_tot u64) journal.Jo
 	}
 }
 
+fn write_readonly_fixture(path string, cfg journal.JournalConfig, event []u8) ! {
+	mut writer := journal.open_file(path, cfg)!
+	defer {
+		writer.destroy()
+	}
+	writer.append(event)!
+	mut checkpoint := writer.snapshot(event)!
+	checkpoint.destroy()
+	writer.close()!
+}
+
+fn readonly_open_code(path string, cfg journal.JournalConfig) int {
+	if mut unexpected := journal.open_file_readonly(path, cfg) {
+		unexpected.destroy()
+		return 0
+	} else {
+		code := errors.code_of(err)
+		errors.destroy_error(err)
+		return code
+	}
+}
+
+fn readonly_guard_codes(mut reader journal.Journal, event []u8) []json2.Any {
+	mut code := 0
+	reader.append(event) or {
+		code = errors.code_of(err)
+		errors.destroy_error(err)
+		journal.RecordMeta{}
+	}
+	mut result := []json2.Any{cap: 4}
+	result << json2.Any(code)
+	code = 0
+	mut snapshot := reader.snapshot(event) or {
+		code = errors.code_of(err)
+		errors.destroy_error(err)
+		journal.Snapshot{}
+	}
+	snapshot.destroy()
+	result << json2.Any(code)
+	code = 0
+	reader.compact_before(2) or {
+		code = errors.code_of(err)
+		errors.destroy_error(err)
+		u64(0)
+	}
+	result << json2.Any(code)
+	code = 0
+	reader.sync() or {
+		code = errors.code_of(err)
+		errors.destroy_error(err)
+	}
+	result << json2.Any(code)
+	return result
+}
+
+fn length_after_readonly_open(path string) !i64 {
+	mut file := os.open_file(path, 'rb')!
+	defer {
+		file.close()
+	}
+	file.seek(0, .end)!
+	return file.tell()
+}
+
+fn record_readonly_observation(mut ctx drift_v.DriftContext, case_id string, payload map[string]json2.Any, writes []string) ! {
+	encoded := json2.Any(payload).json_str()
+	defer {
+		unsafe { encoded.free() }
+	}
+	ctx.check_projection(case_id, encoded)!
+	if !ctx.in_mutation {
+		ctx.record_observation_with_writes(case_id, json2.decode[json2.Any](encoded)!, writes)
+	}
+}
+
+fn observe_readonly_file(mut ctx drift_v.DriftContext, case_id string, live bool) ! {
+	path := '.build/drift_journal_readonly.jrnl'
+	temp := '.build/drift_journal_readonly.jrnl.tmp'
+	if os.exists(path) {
+		os.rm(path)!
+	}
+	if os.exists(temp) {
+		os.rm(temp)!
+	}
+	defer {
+		if os.exists(path) {
+			os.rm(path) or { errors.destroy_error(err) }
+		}
+		if os.exists(temp) {
+			os.rm(temp) or { errors.destroy_error(err) }
+		}
+	}
+	cfg := journal.JournalConfig{
+		durability:       .fsync_full
+		checksum:         .crc32c
+		recovery:         .strict_fail
+		max_record_bytes: 1024
+		max_total_bytes:  65536
+	}
+	mut writes := []string{cap: 2}
+	defer {
+		unsafe { (&array(&writes)).free() }
+	}
+	if live {
+		event := j_bytes_from_text(ctx.when_str(case_id, 'text_arg')!)
+		defer {
+			unsafe { event.free() }
+		}
+		write_readonly_fixture(path, cfg, event)!
+		before := os.read_bytes(path)!
+		defer {
+			unsafe { before.free() }
+		}
+		$if !windows {
+			os.chmod(path, 0o444)!
+		}
+		mut reader := journal.open_file_readonly(path, cfg)!
+		defer {
+			reader.destroy()
+		}
+		mut record := reader.read_seq(1)!
+		defer {
+			record.destroy()
+		}
+		text_out := record.payload_view().bytestr()
+		codes := readonly_guard_codes(mut reader, event)
+		defer {
+			unsafe {
+				text_out.free()
+				codes.free()
+			}
+		}
+		reader.close()!
+		after := os.read_bytes(path)!
+		defer {
+			unsafe { after.free() }
+		}
+		temp_created := os.exists(temp)
+		if before != after {
+			writes << path
+		}
+		if temp_created {
+			writes << temp
+		}
+		record_readonly_observation(mut ctx, case_id, {
+			'ok':             json2.Any(true)
+			'text_output':    json2.Any(text_out)
+			'int_output':     json2.Any(reader.synced_seq())
+			'bool_output':    json2.Any(before == after)
+			'bool_secondary': json2.Any(temp_created)
+			'items':          json2.Any(codes)
+		}, writes)!
+		return
+	}
+
+	missing_code := readonly_open_code(path, cfg)
+	created_missing := os.exists(path)
+	os.write_file(path, '')!
+	empty_code := readonly_open_code(path, cfg)
+	empty_size := length_after_readonly_open(path)!
+	if created_missing || empty_size != 0 {
+		writes << path
+	}
+	write_readonly_fixture(path, cfg, []u8{})!
+	valid := os.read_bytes(path)!
+	defer {
+		unsafe { valid.free() }
+	}
+	torn := valid[..valid.len - 1]
+	mut file := os.open_file(path, 'wb')!
+	file.write(torn)!
+	file.close()
+	torn_code := readonly_open_code(path, cfg)
+	after_strict := os.read_bytes(path)!
+	defer {
+		unsafe { after_strict.free() }
+	}
+	truncate_policy_code := readonly_open_code(path, journal.JournalConfig{
+		...cfg
+		recovery: .truncate_corrupt_tail
+	})
+	after_truncate_policy := os.read_bytes(path)!
+	defer {
+		unsafe { after_truncate_policy.free() }
+	}
+	unchanged := torn == after_strict && torn == after_truncate_policy
+	if !unchanged && writes.len == 0 {
+		writes << path
+	}
+	if os.exists(temp) {
+		writes << temp
+	}
+	codes := [json2.Any(missing_code), json2.Any(empty_code), json2.Any(torn_code),
+		json2.Any(truncate_policy_code)]
+	defer {
+		unsafe { codes.free() }
+	}
+	record_readonly_observation(mut ctx, case_id, {
+		'ok':             json2.Any(0 in [missing_code, empty_code, torn_code, truncate_policy_code]!)
+		'bool_output':    json2.Any(created_missing)
+		'bool_secondary': json2.Any(unchanged)
+		'int_output':     json2.Any(empty_size)
+		'items':          json2.Any(codes)
+	}, writes)!
+}
+
 fn run_journal_case(mut ctx drift_v.DriftContext, case_id string) ! {
 	op := ctx.when_str(case_id, 'operation')!
+	if op == 'journal_readonly_live' || op == 'journal_readonly_invalid_files' {
+		observe_readonly_file(mut ctx, case_id, op == 'journal_readonly_live')!
+		return
+	}
 	mut ok := true
 	mut err_code := ''
 	mut category := ''
@@ -515,6 +725,8 @@ fn test_storage_journal_contract() ! {
 		'journal-replay-cursor-stops-on-corrupt-record',
 		'journal-snapshot-encode-tamper-and-misalign',
 		'journal-compact-reopen-preserves-snapshot-suffix-and-next-seq',
+		'journal-readonly-rejects-writes-and-preserves-file',
+		'journal-readonly-rejects-missing-empty-and-torn-file',
 	]
 	outcome := drift_v.run_drift_case(drift_v.RunOptions{
 		contract: 'storage-journal'

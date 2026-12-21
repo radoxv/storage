@@ -35,6 +35,7 @@ pub const err_deadline_exceeded = 40109
 pub const err_invalid_context = 40110
 pub const err_snapshot_misaligned = 40111
 pub const err_buffer_too_small = 40112
+pub const err_read_only = 40113
 
 struct JournalIdCounter {
 mut:
@@ -679,6 +680,7 @@ mut:
 	cfg             JournalConfig
 	report          RecoveryReport
 	is_mem          bool
+	read_only       bool
 	mem_buf         []u8
 	file_path       string
 	fd              i32     = -1
@@ -710,6 +712,9 @@ fn (j &Journal) check_ready() ! {
 
 fn (j &Journal) check_writable() ! {
 	j.check_ready()!
+	if j.read_only {
+		return errors.new_literal(err_read_only, .unsupported, 'journal is read-only')
+	}
 	if j.fenced {
 		return errors.new_literal(err_io_failed, .unavailable, 'journal is fenced after I/O or sync failure')
 	}
@@ -1278,6 +1283,65 @@ pub fn open_file(path string, cfg JournalConfig) !Journal {
 		} else {
 			u64(0)
 		}
+		generation:      1
+		latest_snap:     snap
+		has_snapshot:    has_snap
+		initialized:     true
+	}
+}
+
+// open_file_readonly opens an existing file without creating, initializing, or
+// repairing it. It requires .strict_fail recovery and a file-backed durability
+// policy. Append, snapshot, compact_before, and sync are unavailable.
+pub fn open_file_readonly(path string, cfg JournalConfig) !Journal {
+	cfg.validate()!
+	if path == '' || cfg.durability == .memory_only || cfg.recovery != .strict_fail {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'read-only file journal requires strict recovery')
+	}
+	mut fd := i32(-1)
+	mut win_h := unsafe { nil }
+	mut file_sz := u64(0)
+	$if !windows {
+		fd, file_sz = file_open_readonly_nix(path)!
+	} $else {
+		win_h, file_sz = file_open_readonly_win(path)!
+	}
+	mut ok := false
+	defer {
+		if !ok {
+			$if !windows {
+				file_close_nix(fd) or { errors.destroy_error(err) }
+			} $else {
+				file_close_win(win_h) or { errors.destroy_error(err) }
+			}
+		}
+	}
+	if file_sz < u64(journal_file_header_bytes) {
+		return errors.new_literal(err_corrupt_record, .corrupt, 'journal header is missing or truncated')
+	}
+	if file_sz > cfg.max_total_bytes || file_sz > u64(max_int) {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'journal file exceeds max_total_bytes')
+	}
+	mut raw := []u8{len: int(file_sz), cap: int(file_sz)}
+	defer {
+		unsafe { raw.free() }
+	}
+	$if !windows {
+		file_pread_exact_nix(fd, mut raw, 0)!
+	} $else {
+		file_pread_exact_win(win_h, mut raw, 0)!
+	}
+	jid, report, entries, last_off, snap, has_snap := scan_and_recover(raw, cfg)!
+	ok = true
+	return Journal{
+		jid:             jid
+		cfg:             cfg
+		report:          report
+		read_only:       true
+		fd:              fd
+		win_handle:      win_h
+		entries:         entries
+		last_rec_offset: last_off
 		generation:      1
 		latest_snap:     snap
 		has_snapshot:    has_snap
