@@ -6,7 +6,7 @@ contracts (pins in `tools/drift/cli-version` and `tools/drift/revision`).
 approved contracts. `.drift/config.toml` and all 6 contracts are owner-approved
 and verified via `make drift-gate`.
 
-## Contract Plan (6 Modules / 64 Cases)
+## Contract Plan (6 Modules / 66 Cases)
 
 All 6 contracts use the typed `storage-api@1` profile
 (`.drift/profiles/storage-api@1.toml`), where:
@@ -23,7 +23,7 @@ All 6 contracts use the typed `storage-api@1` profile
 | Contract file | Module | Code binding | Cases |
 |---|---|---|---:|
 | `.drift/contracts/storage-core.toml` | `storage` | `*.v` | 10 |
-| `.drift/contracts/storage-journal.toml` | `storage.journal` | `journal/*.v` | 10 |
+| `.drift/contracts/storage-journal.toml` | `storage.journal` | `journal/*.v` | 12 |
 | `.drift/contracts/storage-pages.toml` | `storage.pages` | `pages/*.v` | 11 |
 | `.drift/contracts/storage-wal.toml` | `storage.wal` | `wal/*.v` | 10 |
 | `.drift/contracts/storage-index.toml` | `storage.index` | `index/*.v` | 13 |
