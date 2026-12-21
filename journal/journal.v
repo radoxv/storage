@@ -36,6 +36,7 @@ pub const err_invalid_context = 40110
 pub const err_snapshot_misaligned = 40111
 pub const err_buffer_too_small = 40112
 pub const err_read_only = 40113
+pub const err_conflict = 40114
 
 struct JournalIdCounter {
 mut:
@@ -680,11 +681,13 @@ mut:
 	cfg             JournalConfig
 	report          RecoveryReport
 	is_mem          bool
-	read_only       bool
 	mem_buf         []u8
 	file_path       string
 	fd              i32     = -1
 	win_handle      voidptr = unsafe { nil }
+	lock_fd         i32     = -1
+	lock_win_handle voidptr = unsafe { nil }
+	read_only       bool
 	entries         []JournalEntry
 	last_rec_offset u64
 	synced_seq_val  u64
@@ -1171,29 +1174,41 @@ fn scan_and_recover(raw []u8, cfg JournalConfig) !(u64, RecoveryReport, []Journa
 	return jrhd.journal_id, report, entries, last_rec_offset, snap, has_snap
 }
 
-// open_file opens or creates a file-backed Journal at path and runs configured recovery.
-pub fn open_file(path string, cfg JournalConfig) !Journal {
+fn open_file_internal(path string, cfg JournalConfig, exclusive bool) !Journal {
 	cfg.validate()!
 	if path == '' || cfg.durability == .memory_only {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid file journal config')
 	}
+	mut lock_fd := i32(-1)
+	mut lock_win_h := unsafe { nil }
 	mut fd := i32(-1)
 	mut win_h := unsafe { nil }
 	mut file_sz := u64(0)
-	$if !windows {
-		fd, file_sz = file_open_nix(path, cfg.durability == .fsync_full)!
-	} $else {
-		win_h, file_sz = file_open_win(path)!
-	}
 	mut ok := false
 	defer {
 		if !ok {
 			$if !windows {
 				file_close_nix(fd) or { errors.destroy_error(err) }
+				release_journal_lock_nix(lock_fd)
 			} $else {
 				file_close_win(win_h) or { errors.destroy_error(err) }
+				release_journal_lock_win(lock_win_h)
 			}
 		}
+	}
+	if exclusive {
+		$if !windows {
+			jlock := acquire_journal_lock_nix(path)!
+			lock_fd = jlock.fd
+		} $else {
+			jlock := acquire_journal_lock_win(path)!
+			lock_win_h = jlock.win_handle
+		}
+	}
+	$if !windows {
+		fd, file_sz = file_open_nix(path, cfg.durability == .fsync_full)!
+	} $else {
+		win_h, file_sz = file_open_win(path)!
 	}
 
 	has_crc := cfg.checksum == .crc32c
@@ -1217,19 +1232,21 @@ pub fn open_file(path string, cfg JournalConfig) !Journal {
 		}
 		ok = true
 		return Journal{
-			jid:         jid
-			cfg:         cfg
-			report:      RecoveryReport{
+			jid:             jid
+			cfg:             cfg
+			report:          RecoveryReport{
 				journal_id:  jid
 				valid_bytes: u64(journal_file_header_bytes)
 				next_seq:    1
 			}
-			is_mem:      false
-			file_path:   path.clone()
-			fd:          fd
-			win_handle:  win_h
-			generation:  1
-			initialized: true
+			is_mem:          false
+			file_path:       path.clone()
+			fd:              fd
+			win_handle:      win_h
+			lock_fd:         lock_fd
+			lock_win_handle: lock_win_h
+			generation:      1
+			initialized:     true
 		}
 	}
 
@@ -1276,6 +1293,8 @@ pub fn open_file(path string, cfg JournalConfig) !Journal {
 		file_path:       path.clone()
 		fd:              fd
 		win_handle:      win_h
+		lock_fd:         lock_fd
+		lock_win_handle: lock_win_h
 		entries:         entries
 		last_rec_offset: last_off
 		synced_seq_val:  if cfg.durability == .fsync_data || cfg.durability == .fsync_full {
@@ -1290,46 +1309,44 @@ pub fn open_file(path string, cfg JournalConfig) !Journal {
 	}
 }
 
-// open_file_readonly opens an existing file without creating, initializing, or
-// repairing it. It requires .strict_fail recovery and a file-backed durability
-// policy. Append, snapshot, compact_before, and sync are unavailable.
+// open_file opens or creates a file-backed Journal at path and runs configured recovery.
+// It does not acquire a cross-process lock; use open_file_exclusive for opt-in single-writer locking.
+pub fn open_file(path string, cfg JournalConfig) !Journal {
+	return open_file_internal(path, cfg, false)
+}
+
+// open_file_exclusive opens or creates a file-backed Journal at path while holding an exclusive
+// non-blocking lock on the sidecar `<path>.lock` (mode 0600, O_NOFOLLOW on POSIX; share=0 on
+// Windows). The lock is never bound to the data inode (so compaction renames stay protected) and
+// is never unlinked on close()/destroy(). Returns err_conflict (.conflict) if already locked.
+pub fn open_file_exclusive(path string, cfg JournalConfig) !Journal {
+	return open_file_internal(path, cfg, true)
+}
+
+// open_file_readonly reads an existing regular journal file at path into an immutable in-memory
+// snapshot without writing headers, truncating, creating a lock sidecar, or holding the OS fd open.
+// Requires .strict_fail and file-backed durability. Rejects symlinks, non-regular files, and
+// corrupt or oversized images. Append, snapshot, compact_before, and sync return err_read_only.
+// Do not modify the backing file while it is being read.
 pub fn open_file_readonly(path string, cfg JournalConfig) !Journal {
 	cfg.validate()!
 	if path == '' || cfg.durability == .memory_only || cfg.recovery != .strict_fail {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'read-only file journal requires strict recovery')
 	}
-	mut fd := i32(-1)
-	mut win_h := unsafe { nil }
-	mut file_sz := u64(0)
+	mut raw := []u8{}
 	$if !windows {
-		fd, file_sz = file_open_readonly_nix(path)!
+		raw = file_read_all_readonly_nix(path, cfg.max_total_bytes)!
 	} $else {
-		win_h, file_sz = file_open_readonly_win(path)!
+		raw = file_read_all_readonly_win(path, cfg.max_total_bytes)!
 	}
 	mut ok := false
 	defer {
-		if !ok {
-			$if !windows {
-				file_close_nix(fd) or { errors.destroy_error(err) }
-			} $else {
-				file_close_win(win_h) or { errors.destroy_error(err) }
-			}
+		if !ok && raw.cap > 0 {
+			unsafe { raw.free() }
 		}
 	}
-	if file_sz < u64(journal_file_header_bytes) {
+	if raw.len < journal_file_header_bytes {
 		return errors.new_literal(err_corrupt_record, .corrupt, 'journal header is missing or truncated')
-	}
-	if file_sz > cfg.max_total_bytes || file_sz > u64(max_int) {
-		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'journal file exceeds max_total_bytes')
-	}
-	mut raw := []u8{len: int(file_sz), cap: int(file_sz)}
-	defer {
-		unsafe { raw.free() }
-	}
-	$if !windows {
-		file_pread_exact_nix(fd, mut raw, 0)!
-	} $else {
-		file_pread_exact_win(win_h, mut raw, 0)!
 	}
 	jid, report, entries, last_off, snap, has_snap := scan_and_recover(raw, cfg)!
 	ok = true
@@ -1337,9 +1354,9 @@ pub fn open_file_readonly(path string, cfg JournalConfig) !Journal {
 		jid:             jid
 		cfg:             cfg
 		report:          report
+		is_mem:          true
+		mem_buf:         raw
 		read_only:       true
-		fd:              fd
-		win_handle:      win_h
 		entries:         entries
 		last_rec_offset: last_off
 		generation:      1
@@ -1986,19 +2003,32 @@ pub fn (mut j Journal) export_to(ctx &bctx.Context, writer byteio.WriterRef) !u6
 	return total
 }
 
-// close closes the journal and releases its OS descriptor idempotently.
+// close closes the journal and releases its OS descriptor(s) idempotently.
+// When opened with open_file_exclusive, the sidecar lock descriptor is released
+// after the data descriptor without unlinking the .lock file.
 pub fn (mut j Journal) close() ! {
 	if !j.initialized || j.closed {
 		return
 	}
 	j.closed = true
+	defer {
+		$if !windows {
+			release_journal_lock_nix(j.lock_fd)
+			j.lock_fd = -1
+		} $else {
+			release_journal_lock_win(j.lock_win_handle)
+			j.lock_win_handle = unsafe { nil }
+		}
+	}
 	if !j.is_mem {
 		$if !windows {
-			file_close_nix(j.fd)!
+			fd := j.fd
 			j.fd = -1
+			file_close_nix(fd)!
 		} $else {
-			file_close_win(j.win_handle)!
+			h := j.win_handle
 			j.win_handle = unsafe { nil }
+			file_close_win(h)!
 		}
 	}
 }

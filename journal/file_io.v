@@ -8,6 +8,7 @@ import storage.pages
 $if !windows {
 	#include <unistd.h>
 	#include <fcntl.h>
+	#include <sys/file.h>
 	#include <sys/stat.h>
 	#include <stdio.h>
 	#include <errno.h>
@@ -21,6 +22,7 @@ $if !windows {
 	fn C.fdatasync(fd i32) i32
 	fn C.ftruncate(fd i32, length u64) i32
 	fn C.fstat(fd i32, buf &C.stat) i32
+	fn C.flock(fd i32, operation i32) i32
 	fn C.rename(old &char, new &char) i32
 	fn C.unlink(pathname &char) i32
 	fn C.getpid() i32
@@ -34,11 +36,36 @@ $if !windows {
 		QuadPart i64
 	}
 
+	@[typedef]
+	struct C.FILETIME {
+	mut:
+		dwLowDateTime  u32
+		dwHighDateTime u32
+	}
+
+	@[typedef]
+	struct C.BY_HANDLE_FILE_INFORMATION {
+	mut:
+		dwFileAttributes     u32
+		ftCreationTime       C.FILETIME
+		ftLastAccessTime     C.FILETIME
+		ftLastWriteTime      C.FILETIME
+		dwVolumeSerialNumber u32
+		nFileSizeHigh        u32
+		nFileSizeLow         u32
+		nNumberOfLinks       u32
+		nFileIndexHigh       u32
+		nFileIndexLow        u32
+	}
+
 	fn C.CreateFileW(lpFileName &u16, dwDesiredAccess u32, dwShareMode u32, lpSecurityAttributes voidptr, dwCreationDisposition u32, dwFlagsAndAttributes u32, hTemplateFile voidptr) voidptr
 	fn C.ReadFile(hFile voidptr, lpBuffer voidptr, nNumberOfBytesToRead u32, lpNumberOfBytesRead &u32, lpOverlapped voidptr) bool
 	fn C.WriteFile(hFile voidptr, lpBuffer voidptr, nNumberOfBytesToWrite u32, lpNumberOfBytesWritten &u32, lpOverlapped voidptr) bool
 	fn C.CloseHandle(hObject voidptr) bool
 	fn C.GetFileSizeEx(hFile voidptr, lpFileSize &C.LARGE_INTEGER) bool
+	fn C.GetFileType(hFile voidptr) u32
+	fn C.GetFileInformationByHandle(hFile voidptr, lpFileInformation &C.BY_HANDLE_FILE_INFORMATION) i32
+	fn C.GetLastError() u32
 	fn C.SetFilePointerEx(hFile voidptr, liDistanceToMove C.LARGE_INTEGER, lpNewFilePointer &C.LARGE_INTEGER, dwMoveMethod u32) bool
 	fn C.SetEndOfFile(hFile voidptr) bool
 	fn C.MoveFileExW(lpExistingFileName &u16, lpNewFileName &u16, dwFlags u32) bool
@@ -48,14 +75,30 @@ $if !windows {
 	const win_generic_write = u32(0x40000000)
 	const win_file_share_read = u32(0x00000001)
 	const win_file_share_write = u32(0x00000002)
+	const win_file_share_delete = u32(0x00000004)
+	const win_create_new = u32(1)
 	const win_open_existing = u32(3)
 	const win_open_always = u32(4)
-	const win_create_always = u32(2)
+	const win_file_attribute_directory = u32(0x00000010)
 	const win_file_attribute_normal = u32(0x80)
+	const win_file_attribute_reparse_point = u32(0x00000400)
+	const win_file_flag_open_reparse_point = u32(0x00200000)
+	const win_file_flag_backup_semantics = u32(0x02000000)
+	const win_file_type_disk = u32(1)
+	const win_error_file_not_found = u32(2)
+	const win_error_path_not_found = u32(3)
+	const win_error_sharing_violation = u32(32)
+	const win_error_file_exists = u32(80)
 	const win_file_begin = u32(0)
 	const win_movefile_replace_existing = u32(0x1)
 	const win_movefile_write_through = u32(0x8)
 	const win_bcrypt_use_system_preferred_rng = u32(0x00000002)
+}
+
+struct JournalLock {
+mut:
+	fd         i32     = -1
+	win_handle voidptr = unsafe { nil }
 }
 
 fn c_path_copy(path string) ![]u8 {
@@ -73,6 +116,28 @@ fn c_path_copy(path string) ![]u8 {
 		buf[i] = path[i]
 	}
 	buf[path.len] = 0
+	return buf
+}
+
+fn c_sidecar_path_copy(path string, suffix string) ![]u8 {
+	_ = os.max_path_len
+	if path == '' {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'path must not be empty')
+	}
+	for i in 0 .. path.len {
+		if path[i] == 0 {
+			return errors.new_literal(err_invalid_config, .invalid_input, 'path contains NUL byte')
+		}
+	}
+	total := path.len + suffix.len + 1
+	mut buf := []u8{len: total, cap: total}
+	for i in 0 .. path.len {
+		buf[i] = path[i]
+	}
+	for i in 0 .. suffix.len {
+		buf[path.len + i] = suffix[i]
+	}
+	buf[path.len + suffix.len] = 0
 	return buf
 }
 
@@ -128,6 +193,117 @@ $if !windows {
 		return u64(sz)
 	}
 
+	fn stat_regular_file_size_nix(fd i32) !u64 {
+		mut st := unsafe { &C.stat(vcalloc(int(sizeof(C.stat)))) }
+		if st == unsafe { nil } {
+			return errors.new_literal(err_io_failed, .unavailable, 'stat allocation failed')
+		}
+		if C.fstat(fd, st) != 0 {
+			unsafe { free(voidptr(st)) }
+			return errors.new_literal(err_io_failed, .unavailable, 'fstat failed')
+		}
+		mode := u32(st.st_mode)
+		sz := st.st_size
+		unsafe { free(voidptr(st)) }
+		if (mode & u32(C.S_IFMT)) != u32(C.S_IFREG) {
+			return errors.new_literal(err_invalid_config, .invalid_input, 'journal path is not a regular file')
+		}
+		if sz < 0 {
+			return errors.new_literal(err_io_failed, .unavailable, 'negative file size')
+		}
+		return u64(sz)
+	}
+
+	fn open_retry_eintr_nix(cpath &char, flags i32, mode u32) i32 {
+		for {
+			fd := C.open(cpath, flags, mode)
+			if fd < 0 && C.errno == C.EINTR {
+				continue
+			}
+			return fd
+		}
+		return -1
+	}
+
+	fn flock_retry_eintr_nix(fd i32, op i32) i32 {
+		for {
+			rc := C.flock(fd, op)
+			if rc < 0 && C.errno == C.EINTR {
+				continue
+			}
+			return rc
+		}
+		return -1
+	}
+
+	fn acquire_journal_lock_nix(path string) !JournalLock {
+		cpath := c_sidecar_path_copy(path, '.lock')!
+		defer {
+			unsafe { cpath.free() }
+		}
+		lfd := open_retry_eintr_nix(&char(cpath.data), C.O_RDWR | C.O_CREAT | C.O_CLOEXEC | C.O_NOFOLLOW | C.O_NONBLOCK,
+			0o600)
+		if lfd < 0 {
+			return errors.new_literal(err_io_failed, .unavailable, 'failed to open journal lock file')
+		}
+		_ = stat_regular_file_size_nix(lfd) or {
+			C.close(lfd)
+			return err
+		}
+		if flock_retry_eintr_nix(lfd, C.LOCK_EX | C.LOCK_NB) == -1 {
+			flock_err := C.errno
+			C.close(lfd)
+			if flock_err == C.EWOULDBLOCK || flock_err == C.EAGAIN {
+				return errors.new_literal(err_conflict, .conflict, 'journal is already locked by another writer')
+			}
+			return errors.new_literal(err_io_failed, .unavailable, 'failed to lock journal lock file')
+		}
+		return JournalLock{
+			fd: lfd
+		}
+	}
+
+	fn release_journal_lock_nix(fd i32) {
+		if fd >= 0 {
+			_ = C.close(fd)
+		}
+	}
+
+	fn file_read_all_readonly_nix(path string, max_bytes u64) ![]u8 {
+		cpath := c_path_copy(path)!
+		defer {
+			unsafe { cpath.free() }
+		}
+		fd := open_retry_eintr_nix(&char(cpath.data), C.O_RDONLY | C.O_CLOEXEC | C.O_NOFOLLOW | C.O_NONBLOCK,
+			0)
+		if fd < 0 {
+			if C.errno == C.ENOENT {
+				return errors.new_literal(err_io_failed, .not_found, 'journal file not found')
+			}
+			return errors.new_literal(err_io_failed, .unavailable, 'failed to open journal file read-only')
+		}
+		defer {
+			C.close(fd)
+		}
+		sz := stat_regular_file_size_nix(fd)!
+		if sz == 0 {
+			return errors.new_literal(err_corrupt_record, .corrupt, 'journal file is empty')
+		}
+		if sz > max_bytes || sz > u64(max_int) {
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'journal file exceeds max_total_bytes')
+		}
+		mut raw := []u8{len: int(sz), cap: int(sz)}
+		mut ok := false
+		defer {
+			if !ok && raw.cap > 0 {
+				unsafe { raw.free() }
+			}
+		}
+		file_pread_exact_nix(fd, mut raw, 0)!
+		ok = true
+		return raw
+	}
+
 	fn file_open_nix(path string, sync_dir bool) !(i32, u64) {
 		cpath := c_path_copy(path)!
 		defer {
@@ -152,22 +328,6 @@ $if !windows {
 				C.close(fd)
 				return err
 			}
-		}
-		return fd, sz
-	}
-
-	fn file_open_readonly_nix(path string) !(i32, u64) {
-		cpath := c_path_copy(path)!
-		defer {
-			unsafe { cpath.free() }
-		}
-		fd := C.open(&char(cpath.data), C.O_RDONLY | C.O_CLOEXEC, 0)
-		if fd < 0 {
-			return errors.new_literal(err_io_failed, .unavailable, 'failed to open journal file read-only')
-		}
-		sz := stat_file_size_nix(fd) or {
-			C.close(fd)
-			return err
 		}
 		return fd, sz
 	}
@@ -264,19 +424,17 @@ $if !windows {
 		defer {
 			unsafe { ctgt.free() }
 		}
-		mut ctmp := []u8{len: j.file_path.len + 5, cap: j.file_path.len + 5}
+		ctmp := c_sidecar_path_copy(j.file_path, '.tmp')!
 		defer {
 			unsafe { ctmp.free() }
 		}
-		for i in 0 .. j.file_path.len {
-			ctmp[i] = j.file_path[i]
+		tmp_flags := C.O_RDWR | C.O_CREAT | C.O_EXCL | C.O_NOFOLLOW | C.O_CLOEXEC
+		mut tfd := open_retry_eintr_nix(&char(ctmp.data), tmp_flags, 0o644)
+		if tfd < 0 && C.errno == C.EEXIST {
+			// unlink removes stale regular files or symlinks without following them.
+			_ = C.unlink(&char(ctmp.data))
+			tfd = open_retry_eintr_nix(&char(ctmp.data), tmp_flags, 0o644)
 		}
-		ctmp[j.file_path.len] = `.`
-		ctmp[j.file_path.len + 1] = `t`
-		ctmp[j.file_path.len + 2] = `m`
-		ctmp[j.file_path.len + 3] = `p`
-		ctmp[j.file_path.len + 4] = 0
-		tfd := C.open(&char(ctmp.data), C.O_RDWR | C.O_CREAT | C.O_TRUNC | C.O_CLOEXEC, 0o644)
 		if tfd < 0 {
 			return errors.new_literal(err_io_failed, .unavailable, 'failed to create compaction temp file')
 		}
@@ -330,23 +488,113 @@ $if !windows {
 		file_close_nix(old_fd) or { errors.destroy_error(err) }
 	}
 } $else {
-	fn file_open_win(path string) !(voidptr, u64) {
-		return file_open_access_win(path, win_generic_read | win_generic_write, win_open_always)
+	fn check_win_regular_no_reparse(h voidptr) ! {
+		if C.GetFileType(h) != win_file_type_disk {
+			return errors.new_literal(err_invalid_config, .invalid_input, 'journal path is not a regular file')
+		}
+		mut info := C.BY_HANDLE_FILE_INFORMATION{}
+		if C.GetFileInformationByHandle(h, &info) == 0 {
+			return errors.new_literal(err_io_failed, .unavailable, 'GetFileInformationByHandle failed')
+		}
+		if (info.dwFileAttributes & win_file_attribute_reparse_point) != 0 {
+			return errors.new_literal(err_io_failed, .unavailable, 'journal path must not be a reparse point')
+		}
+		if (info.dwFileAttributes & win_file_attribute_directory) != 0 {
+			return errors.new_literal(err_invalid_config, .invalid_input, 'journal path is not a regular file')
+		}
 	}
 
-	fn file_open_readonly_win(path string) !(voidptr, u64) {
-		return file_open_access_win(path, win_generic_read, win_open_existing)
+	fn acquire_journal_lock_win(path string) !JournalLock {
+		cpath := c_path_copy(path)!
+		unsafe { cpath.free() }
+		lock_path := path + '.lock'
+		defer {
+			unsafe { lock_path.free() }
+		}
+		wpath := lock_path.to_wide()
+		defer {
+			unsafe { free(voidptr(wpath)) }
+		}
+		h := C.CreateFileW(wpath, win_generic_read | win_generic_write, 0, unsafe { nil },
+			win_open_always, win_file_attribute_normal | win_file_flag_open_reparse_point,
+			unsafe { nil })
+		if h == unsafe { nil } || h == voidptr(-1) {
+			if C.GetLastError() == win_error_sharing_violation {
+				return errors.new_literal(err_conflict, .conflict, 'journal is already locked by another writer')
+			}
+			return errors.new_literal(err_io_failed, .unavailable, 'failed to open journal lock file')
+		}
+		check_win_regular_no_reparse(h) or {
+			C.CloseHandle(h)
+			return err
+		}
+		return JournalLock{
+			win_handle: h
+		}
 	}
 
-	fn file_open_access_win(path string, access u32, disposition u32) !(voidptr, u64) {
+	fn release_journal_lock_win(h voidptr) {
+		if h != unsafe { nil } && h != voidptr(-1) {
+			_ = C.CloseHandle(h)
+		}
+	}
+
+	fn file_read_all_readonly_win(path string, max_bytes u64) ![]u8 {
 		cpath := c_path_copy(path)!
 		unsafe { cpath.free() }
 		wpath := path.to_wide()
 		defer {
 			unsafe { free(voidptr(wpath)) }
 		}
-		h := C.CreateFileW(wpath, access, win_file_share_read | win_file_share_write,
-			unsafe { nil }, disposition, win_file_attribute_normal, unsafe { nil })
+		h := C.CreateFileW(wpath, win_generic_read, win_file_share_read | win_file_share_write | win_file_share_delete,
+			unsafe { nil }, win_open_existing, win_file_attribute_normal | win_file_flag_open_reparse_point | win_file_flag_backup_semantics,
+			unsafe { nil })
+		if h == unsafe { nil } || h == voidptr(-1) {
+			gle := C.GetLastError()
+			if gle == win_error_file_not_found || gle == win_error_path_not_found {
+				return errors.new_literal(err_io_failed, .not_found, 'journal file not found')
+			}
+			return errors.new_literal(err_io_failed, .unavailable, 'CreateFileW read-only failed')
+		}
+		defer {
+			C.CloseHandle(h)
+		}
+		check_win_regular_no_reparse(h)!
+		mut li := C.LARGE_INTEGER{}
+		if !C.GetFileSizeEx(h, &li) {
+			return errors.new_literal(err_io_failed, .unavailable, 'GetFileSizeEx failed')
+		}
+		if li.QuadPart < 0 {
+			return errors.new_literal(err_io_failed, .unavailable, 'negative file size')
+		}
+		sz := u64(li.QuadPart)
+		if sz == 0 {
+			return errors.new_literal(err_corrupt_record, .corrupt, 'journal file is empty')
+		}
+		if sz > max_bytes || sz > u64(max_int) {
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'journal file exceeds max_total_bytes')
+		}
+		mut raw := []u8{len: int(sz), cap: int(sz)}
+		mut ok := false
+		defer {
+			if !ok && raw.cap > 0 {
+				unsafe { raw.free() }
+			}
+		}
+		file_pread_exact_win(h, mut raw, 0)!
+		ok = true
+		return raw
+	}
+
+	fn file_open_win(path string) !(voidptr, u64) {
+		cpath := c_path_copy(path)!
+		unsafe { cpath.free() }
+		wpath := path.to_wide()
+		defer {
+			unsafe { free(voidptr(wpath)) }
+		}
+		h := C.CreateFileW(wpath, win_generic_read | win_generic_write, win_file_share_read | win_file_share_write,
+			unsafe { nil }, win_open_always, win_file_attribute_normal, unsafe { nil })
 		if h == unsafe { nil } || h == voidptr(-1) {
 			return errors.new_literal(err_io_failed, .unavailable, 'CreateFileW failed')
 		}
@@ -456,8 +704,17 @@ $if !windows {
 		defer {
 			unsafe { free(voidptr(wtgt)) }
 		}
-		th := C.CreateFileW(wtmp, win_generic_read | win_generic_write, win_file_share_read | win_file_share_write,
-			unsafe { nil }, win_create_always, win_file_attribute_normal, unsafe { nil })
+		mut th := C.CreateFileW(wtmp, win_generic_read | win_generic_write, win_file_share_read | win_file_share_write,
+			unsafe { nil }, win_create_new, win_file_attribute_normal | win_file_flag_open_reparse_point,
+			unsafe { nil })
+		if (th == unsafe { nil } || th == voidptr(-1))
+			&& C.GetLastError() == win_error_file_exists {
+			// DeleteFileW removes stale regular files or symlinks without following them.
+			C.DeleteFileW(wtmp)
+			th = C.CreateFileW(wtmp, win_generic_read | win_generic_write, win_file_share_read | win_file_share_write,
+				unsafe { nil }, win_create_new, win_file_attribute_normal | win_file_flag_open_reparse_point,
+				unsafe { nil })
+		}
 		if th == unsafe { nil } || th == voidptr(-1) {
 			return errors.new_literal(err_io_failed, .unavailable, 'CreateFileW temp failed')
 		}

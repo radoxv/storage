@@ -248,7 +248,7 @@ fn test_file_readonly_is_strict_and_never_writes() ! {
 		max_record_bytes: 1024
 		max_total_bytes:  65536
 	}
-	assert_readonly_open_error(path, cfg, err_io_failed, .unavailable)
+	assert_readonly_open_error(path, cfg, err_io_failed, .not_found)
 	assert !os.exists(path)
 	os.write_file(path, '')!
 	assert_readonly_open_error(path, cfg, err_corrupt_record, .corrupt)
@@ -1259,6 +1259,387 @@ fn test_scan_rejects_embedded_snapshot_ahead_of_last_seq_and_fuzz_bitflips() ! {
 		} else {
 			assert errors.code_of(err) == err_corrupt_record
 			errors.destroy_error(err)
+		}
+	}
+}
+
+$if !windows {
+	fn C.mkdir(pathname &char, mode u32) i32
+}
+
+fn file_size_for_assert(path string) !u64 {
+	$if !windows {
+		cpath := c_path_copy(path)!
+		defer {
+			unsafe { cpath.free() }
+		}
+		fd := C.open(&char(cpath.data), C.O_RDONLY | C.O_CLOEXEC | C.O_NOFOLLOW, 0)
+		if fd < 0 {
+			return errors.new_literal(err_io_failed, .unavailable, 'test stat open failed')
+		}
+		defer {
+			C.close(fd)
+		}
+		return stat_regular_file_size_nix(fd)
+	} $else {
+		return os.file_size(path)
+	}
+}
+
+fn mkdir_no_leak(path string) ! {
+	$if !windows {
+		cpath := c_path_copy(path)!
+		defer {
+			unsafe { cpath.free() }
+		}
+		if C.mkdir(&char(cpath.data), 0o755) != 0 {
+			return errors.new_literal(err_io_failed, .unavailable, 'test mkdir failed')
+		}
+	} $else {
+		os.mkdir(path)!
+	}
+}
+
+fn unlink_if_any(path string) {
+	$if !windows {
+		cpath := c_path_copy(path) or {
+			errors.destroy_error(err)
+			return
+		}
+		_ = C.unlink(&char(cpath.data))
+		unsafe { cpath.free() }
+	} $else {
+		if os.exists(path) {
+			os.rm(path) or { errors.destroy_error(err) }
+		}
+	}
+}
+
+fn test_open_file_readonly_blocks_mutations_and_edge_cases() ! {
+	if !os.exists('.build') {
+		mkdir_no_leak('.build')!
+	}
+	jpath := '.build/test_journal_ro.jrnl'
+	lpath := '.build/test_journal_ro.jrnl.lock'
+	empty_path := '.build/test_journal_ro_empty.jrnl'
+	missing_path := '.build/test_journal_ro_missing.jrnl'
+	link_path := '.build/test_journal_ro_link.jrnl'
+	dir_path := '.build/test_journal_ro_dir'
+	for p in [jpath, lpath, empty_path, missing_path, link_path] {
+		unlink_if_any(p)
+	}
+	if os.exists(dir_path) {
+		os.rmdir(dir_path) or { errors.destroy_error(err) }
+	}
+	defer {
+		for p in [jpath, lpath, empty_path, missing_path, link_path] {
+			unlink_if_any(p)
+		}
+		if os.exists(dir_path) {
+			os.rmdir(dir_path) or { errors.destroy_error(err) }
+		}
+	}
+
+	cfg := JournalConfig{
+		durability:       .fsync_full
+		checksum:         .crc32c
+		recovery:         .strict_fail
+		max_record_bytes: 512
+		max_total_bytes:  8192
+	}
+	trunc_cfg := JournalConfig{
+		durability:       .fsync_full
+		checksum:         .crc32c
+		recovery:         .truncate_corrupt_tail
+		max_record_bytes: 512
+		max_total_bytes:  8192
+	}
+	small_cfg := JournalConfig{
+		durability:       .fsync_full
+		checksum:         .crc32c
+		recovery:         .strict_fail
+		max_record_bytes: 16
+		max_total_bytes:  100
+	}
+
+	// ENOENT fails closed and never creates the file.
+	if mut jm := open_file_readonly(missing_path, cfg) {
+		jm.destroy()
+		assert false
+	} else {
+		assert_err(err, err_io_failed, .not_found)
+	}
+	assert !os.exists(missing_path)
+
+	// Empty file (0 bytes) fails closed and is never modified/header-initialized.
+	mut ef := os.open_file(empty_path, 'wb')!
+	ef.close()
+	if mut je := open_file_readonly(empty_path, cfg) {
+		je.destroy()
+		assert false
+	} else {
+		assert_err(err, err_corrupt_record, .corrupt)
+	}
+	assert file_size_for_assert(empty_path)! == 0
+
+	// Write a valid journal with 2 events and 1 snapshot.
+	mut jw := open_file(jpath, cfg)!
+	e1 := bytes_from_str('alpha')
+	defer {
+		unsafe { e1.free() }
+	}
+	e2 := bytes_from_str('beta')
+	defer {
+		unsafe { e2.free() }
+	}
+	snap_data := bytes_from_str('ckpt1')
+	defer {
+		unsafe { snap_data.free() }
+	}
+	_ = jw.append(e1)!
+	mut s := jw.snapshot(snap_data)!
+	s.destroy()
+	_ = jw.append(e2)!
+	orig_id := jw.id()
+	orig_size := jw.size_bytes()
+	jw.close()!
+	jw.destroy()
+
+	// Size bound exceeded fails closed.
+	assert orig_size > small_cfg.max_total_bytes
+	if mut js := open_file_readonly(jpath, small_cfg) {
+		js.destroy()
+		assert false
+	} else {
+		assert_err(err, err_limit_exceeded, .limit_exceeded)
+	}
+
+	// Open read-only succeeds, reads data, never creates a .lock sidecar.
+	mut jr := open_file_readonly(jpath, cfg)!
+	assert !os.exists(lpath)
+	assert jr.fd == -1
+	assert jr.win_handle == unsafe { nil }
+	assert jr.id() == orig_id
+	assert jr.last_seq() == 2
+	mut r1 := jr.read_seq(1)!
+	assert r1.payload_view() == e1
+	r1.destroy()
+	mut r2 := jr.read_seq(2)!
+	assert r2.payload_view() == e2
+	r2.destroy()
+	mut rs := jr.latest_snapshot()!
+	assert rs.payload_view() == snap_data
+	rs.destroy()
+
+	// All mutating operations must fail closed with err_read_only.
+	if _ := jr.append(e1) {
+		jr.destroy()
+		assert false
+	} else {
+		assert_err(err, err_read_only, .unsupported)
+	}
+	if mut sp := jr.snapshot(snap_data) {
+		sp.destroy()
+		jr.destroy()
+		assert false
+	} else {
+		assert_err(err, err_read_only, .unsupported)
+	}
+	if _ := jr.compact_before(2) {
+		jr.destroy()
+		assert false
+	} else {
+		assert_err(err, err_read_only, .unsupported)
+	}
+	if _ := jr.sync() {
+		jr.destroy()
+		assert false
+	} else {
+		assert_err(err, err_read_only, .unsupported)
+	}
+	assert file_size_for_assert(jpath)! == orig_size
+	// close()/destroy() must be idempotent.
+	jr.close()!
+	jr.close()!
+	jr.destroy()
+	jr.destroy()
+
+	// Append a torn trailing byte and confirm readonly never truncates the file on disk.
+	mut tf := os.open_file(jpath, 'ab')!
+	torn := [u8(0x55), 0xaa, 0x11]
+	defer {
+		unsafe { torn.free() }
+	}
+	tf.write(torn)!
+	tf.close()
+	torn_size := file_size_for_assert(jpath)!
+	assert torn_size == orig_size + u64(torn.len)
+	if mut jrs := open_file_readonly(jpath, cfg) {
+		jrs.destroy()
+		assert false
+	} else {
+		assert_err(err, err_corrupt_record, .corrupt)
+	}
+	assert file_size_for_assert(jpath)! == torn_size
+	assert_readonly_open_error(jpath, trunc_cfg, err_invalid_config, .invalid_input)
+	assert file_size_for_assert(jpath)! == torn_size
+
+	$if !windows {
+		// Symlink fails closed (O_NOFOLLOW).
+		os.symlink('test_journal_ro.jrnl', link_path)!
+		if mut jl := open_file_readonly(link_path, cfg) {
+			jl.destroy()
+			assert false
+		} else {
+			assert_err(err, err_io_failed, .unavailable)
+		}
+		// Non-regular file (directory) fails closed (fstat / S_ISREG).
+		mkdir_no_leak(dir_path)!
+		if mut jd := open_file_readonly(dir_path, cfg) {
+			jd.destroy()
+			assert false
+		} else {
+			assert_err(err, err_invalid_config, .invalid_input)
+		}
+	}
+}
+
+fn test_open_file_exclusive_lock_compaction_and_symlink_hardening() ! {
+	if !os.exists('.build') {
+		mkdir_no_leak('.build')!
+	}
+	jpath := '.build/test_journal_excl.jrnl'
+	lpath := '.build/test_journal_excl.jrnl.lock'
+	tpath := '.build/test_journal_excl.jrnl.tmp'
+	sentinel := '.build/test_journal_sentinel.dat'
+	for p in [jpath, lpath, tpath, sentinel] {
+		unlink_if_any(p)
+	}
+	defer {
+		for p in [jpath, lpath, tpath, sentinel] {
+			unlink_if_any(p)
+		}
+	}
+
+	cfg := JournalConfig{
+		durability:       .fsync_full
+		checksum:         .crc32c
+		recovery:         .strict_fail
+		max_record_bytes: 512
+		max_total_bytes:  8192
+	}
+
+	// Default open_file does not create a .lock sidecar.
+	mut jdef := open_file(jpath, cfg)!
+	assert !os.exists(lpath)
+	e1 := bytes_from_str('one')
+	defer {
+		unsafe { e1.free() }
+	}
+	e2 := bytes_from_str('two')
+	defer {
+		unsafe { e2.free() }
+	}
+	snap_data := bytes_from_str('s1')
+	defer {
+		unsafe { snap_data.free() }
+	}
+	_ = jdef.append(e1)!
+	jdef.close()!
+	jdef.destroy()
+
+	// open_file_exclusive acquires sidecar .lock and rejects a second writer with err_conflict.
+	mut j1 := open_file_exclusive(jpath, cfg)!
+	assert os.exists(lpath)
+	if mut j_dup := open_file_exclusive(jpath, cfg) {
+		j_dup.destroy()
+		j1.destroy()
+		assert false
+	} else {
+		assert_err(err, err_conflict, .conflict)
+	}
+
+	// Compaction renames data file inode, yet the sidecar lock must remain held.
+	mut s1 := j1.snapshot(snap_data)!
+	s1.destroy()
+	_ = j1.append(e2)!
+	_ = j1.compact_before(2)!
+	if mut j_dup2 := open_file_exclusive(jpath, cfg) {
+		j_dup2.destroy()
+		j1.destroy()
+		assert false
+	} else {
+		assert_err(err, err_conflict, .conflict)
+	}
+
+	// A stale regular <path>.tmp left behind by a crash must be unlinked and replaced so compaction succeeds.
+	stale_bytes := bytes_from_str('stale-tmp')
+	defer {
+		unsafe { stale_bytes.free() }
+	}
+	mut stale_f := os.open_file(tpath, 'wb')!
+	stale_f.write(stale_bytes)!
+	stale_f.close()
+	mut s_stale := j1.snapshot(snap_data)!
+	s_stale.destroy()
+	_ = j1.compact_before(2)!
+	assert !os.exists(tpath)
+	mut r_after_stale := j1.read_seq(2)!
+	assert r_after_stale.payload_view() == e2
+	r_after_stale.destroy()
+
+	// Plant a symlink at <path>.tmp pointing to sentinel; compact_before must unlink the symlink
+	// without following it, succeed with a fresh regular temp file, and leave sentinel untouched.
+	$if !windows {
+		sentinel_bytes := bytes_from_str('KEEP-ME')
+		defer {
+			unsafe { sentinel_bytes.free() }
+		}
+		mut sf := os.open_file(sentinel, 'wb')!
+		sf.write(sentinel_bytes)!
+		sf.close()
+		os.symlink('test_journal_sentinel.dat', tpath)!
+		mut s2 := j1.snapshot(snap_data)!
+		s2.destroy()
+		_ = j1.compact_before(3)!
+		assert !os.exists(tpath)
+		got := os.read_bytes(sentinel)!
+		defer {
+			unsafe { got.free() }
+		}
+		assert got == sentinel_bytes
+		// Sidecar lock must still be held after compaction over the unlinked symlink.
+		if mut j_dup3 := open_file_exclusive(jpath, cfg) {
+			j_dup3.destroy()
+			j1.destroy()
+			assert false
+		} else {
+			assert_err(err, err_conflict, .conflict)
+		}
+	}
+
+	// Closing/destroying releases the lock without unlinking the .lock sidecar, allowing reopen.
+	j1.close()!
+	j1.close()!
+	assert os.exists(lpath)
+	j1.destroy()
+	assert os.exists(lpath)
+
+	mut j2 := open_file_exclusive(jpath, cfg)!
+	assert j2.last_seq() == 2
+	j2.close()!
+	j2.destroy()
+	assert os.exists(lpath)
+
+	// Symlink at <path>.lock must fail closed (O_NOFOLLOW).
+	$if !windows {
+		os.rm(lpath) or { errors.destroy_error(err) }
+		os.symlink('test_journal_excl.jrnl', lpath)!
+		if mut j_sym := open_file_exclusive(jpath, cfg) {
+			j_sym.destroy()
+			assert false
+		} else {
+			assert_err(err, err_io_failed, .unavailable)
 		}
 	}
 }

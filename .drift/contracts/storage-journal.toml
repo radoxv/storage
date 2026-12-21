@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "storage-journal"
-intent = "Verify JRHD/JRNL header-protected framing, monotonic sequencing, honest append-vs-fsync durability, byte ceiling atomicity, torn-tail recovery modes, fail-closed mid-log and interior-length corruption, replay cursor corruption/cancellation handling, persisted aligned snapshots, and compaction-plus-reopen continuity in storage.journal."
+intent = "Verify JRHD/JRNL header-protected framing, monotonic sequencing, honest append-vs-fsync durability, byte ceiling atomicity, torn-tail recovery modes, fail-closed mid-log and interior-length corruption, replay cursor corruption/cancellation handling, persisted aligned snapshots, compaction-plus-reopen continuity, descriptor-free strict read-only inspection, and opt-in exclusive writer locking across hardened compaction in storage.journal."
 
 [use]
 profile = "storage-api@1"
@@ -142,8 +142,33 @@ then.bool_secondary = true
 then.int_output = 0
 then.items = [40107, 40106, 40106, 40101]
 
+[cases.journal-open-file-readonly-hardening-not-found-and-symlink]
+at = ["unit"]
+writes = []
+when.operation = "journal_open_file_readonly_hardening"
+then.ok = false
+then.error_code = "40107"
+then.category = "not_found"
+then.int_output = 40107
+then.int_secondary = 40101
+then.bool_output = true
+then.items = [40113, 40113, 40113, 40113]
+
+[cases.journal-open-file-exclusive-lock-contention-and-compaction-recovery]
+at = ["unit"]
+writes = []
+when.operation = "journal_open_file_exclusive_and_compact"
+when.text_arg = "snap-ex"
+then.ok = true
+then.int_output = 40114
+then.int_secondary = 40114
+then.bool_output = true
+then.bool_secondary = true
+then.text_output = "snap-ex"
+then.items = [40114]
+
 [approval]
-behavior_ref = "dr2b:7f8d534be26d"
+behavior_ref = "dr2b:585406675b2a"
 assurance_ref = "dr2a:9cb1c3abdc2a"
 by = "Lukasz Radkiewicz"
-at = 2026-12-21T02:20:38Z
+at = 2026-12-21T16:26:41Z

@@ -83,21 +83,35 @@
 | `err_limit_exceeded` | `40104` | `.limit_exceeded` | Record exceeds `max_record_bytes` or log exceeds `max_total_bytes` |
 | `err_out_of_bounds` | `40105` | `.invalid_input` | Offset/seq not present, no snapshot persisted, or stale cursor generation |
 | `err_corrupt_record` | `40106` | `.corrupt` | Bad magic/version/flags, header or payload CRC mismatch, torn record, broken `prev_offset`/seq chain |
-| `err_io_failed` | `40107` | `.unavailable` | OS I/O error or injected fault |
+| `err_io_failed` | `40107` | `.unavailable`, `.not_found` | OS I/O error or injected fault; missing file on read-only open |
 | `err_canceled` | `40108` | `.canceled` | `base.context.Context` canceled |
 | `err_deadline_exceeded` | `40109` | `.timeout` | `base.context.Context` deadline exceeded |
 | `err_invalid_context` | `40110` | `.invalid_input` | Uninitialized `base.context.Context` |
 | `err_snapshot_misaligned` | `40111` | `.conflict` | Snapshot `journal_id` mismatch, `at_seq > last_seq`, or compaction past persisted snapshot |
 | `err_buffer_too_small` | `40112` | `.invalid_input` | Caller destination buffer too small |
-
 | `err_read_only` | `40113` | `.unsupported` | Mutation or `sync()` on a read-only journal |
+| `err_conflict` | `40114` | `.conflict` | Another exclusive writer holds the sidecar lock |
 
 ## 4. Public API Surface
 
 Use `open_file_readonly` to inspect an existing journal without write access.
-It requires `.strict_fail` and a file-backed durability policy, rejects empty or
-corrupt files without repairing them, and does not establish a sync boundary
-(`synced_seq()` is zero). Do not modify the backing file while inspecting it.
+It requires `.strict_fail` and a file-backed durability policy. It rejects
+symlinks (Windows reparse points), non-regular files, oversized files, and
+empty or corrupt images without changing the file. It closes the OS descriptor
+or handle before returning an in-memory image and does not establish a sync
+boundary (`synced_seq()` is zero). Do not modify the file while the image is
+being read.
+
+Use `open_file_exclusive` to opt in to non-blocking, cooperative writer locking.
+It acquires `<path>.lock` before opening the data file and holds it across
+compaction. `close()` and `destroy()` release the lock after closing the data
+file and leave the sidecar in place. All writers must use the same path and
+opt in; `open_file` does not participate. Do not remove the sidecar while a
+writer may hold it.
+
+File compaction exclusively creates `<path>.tmp` without following a symlink.
+If the name already exists, it removes that entry without following it and
+retries creation once before continuing with atomic replacement.
 
 ```v
 pub const journal_header_magic = [u8(`J`), `R`, `H`, `D`]!
@@ -142,6 +156,7 @@ pub fn (mut c ReplayCursor) destroy()
 pub struct Journal { ... }
 pub fn open_file(path string, cfg JournalConfig) !Journal
 pub fn open_file_readonly(path string, cfg JournalConfig) !Journal
+pub fn open_file_exclusive(path string, cfg JournalConfig) !Journal
 pub fn open_memory(cfg JournalConfig) !Journal
 pub fn open_memory_from_bytes(raw []u8, cfg JournalConfig) !Journal
 pub fn (j &Journal) id() u64
