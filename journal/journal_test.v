@@ -230,6 +230,129 @@ fn test_append_read_limits_and_closed_semantics() ! {
 	j.destroy()
 }
 
+fn test_file_readonly_is_strict_and_never_writes() ! {
+	if !os.exists('.build') {
+		os.mkdir('.build') or { errors.destroy_error(err) }
+	}
+	path := '.build/test_journal_readonly.jrnl'
+	if os.exists(path) {
+		os.rm(path)!
+	}
+	defer {
+		os.rm(path) or { errors.destroy_error(err) }
+	}
+	cfg := JournalConfig{
+		durability:       .fsync_full
+		checksum:         .crc32c
+		recovery:         .strict_fail
+		max_record_bytes: 1024
+		max_total_bytes:  65536
+	}
+	assert_readonly_open_error(path, cfg, err_io_failed, .unavailable)
+	assert !os.exists(path)
+	os.write_file(path, '')!
+	assert_readonly_open_error(path, cfg, err_corrupt_record, .corrupt)
+	mut empty := os.open_file(path, 'rb')!
+	empty.seek(0, .end)!
+	assert empty.tell()! == 0
+	empty.close()
+
+	mut writer := open_file(path, cfg)!
+	defer {
+		writer.destroy()
+	}
+	payload := bytes_from_str('read me')
+	defer {
+		unsafe { payload.free() }
+	}
+	writer.append(payload)!
+	mut snap := writer.snapshot(payload)!
+	snap.destroy()
+	writer.close()!
+	before := os.read_bytes(path)!
+	defer {
+		unsafe { before.free() }
+	}
+	$if !windows {
+		os.chmod(path, 0o444)!
+	}
+	mut reader := open_file_readonly(path, cfg)!
+	defer {
+		reader.destroy()
+	}
+	assert reader.last_seq() == 1
+	assert reader.synced_seq() == 0
+	mut record := reader.read_seq(1)!
+	defer {
+		record.destroy()
+	}
+	assert pages.equal_bytes(record.payload_view(), payload)
+	mut checkpoint := reader.latest_snapshot()!
+	defer {
+		checkpoint.destroy()
+	}
+	assert pages.equal_bytes(checkpoint.payload_view(), payload)
+	if _ := reader.append(payload) {
+		assert false
+	} else {
+		assert_err(err, err_read_only, .unsupported)
+	}
+	if mut unexpected := reader.snapshot(payload) {
+		unexpected.destroy()
+		assert false
+	} else {
+		assert_err(err, err_read_only, .unsupported)
+	}
+	if _ := reader.compact_before(2) {
+		assert false
+	} else {
+		assert_err(err, err_read_only, .unsupported)
+	}
+	mut sync_rejected := false
+	reader.sync() or {
+		assert errors.code_of(err) == err_read_only
+		assert errors.category_of(err) == .unsupported
+		errors.destroy_error(err)
+		sync_rejected = true
+	}
+	assert sync_rejected
+	reader.close()!
+	assert_file_bytes(path, before)!
+	assert !os.exists('.build/test_journal_readonly.jrnl.tmp')
+	$if !windows {
+		os.chmod(path, 0o644)!
+	}
+
+	// Leave one byte missing from the final frame, a repairable tail for open_file.
+	torn := before[..before.len - 1]
+	mut f := os.open_file(path, 'wb')!
+	f.write(torn)!
+	f.close()
+	assert_readonly_open_error(path, cfg, err_corrupt_record, .corrupt)
+	assert_readonly_open_error(path, JournalConfig{
+		...cfg
+		recovery: .truncate_corrupt_tail
+	}, err_invalid_config, .invalid_input)
+	assert_file_bytes(path, torn)!
+}
+
+fn assert_readonly_open_error(path string, cfg JournalConfig, code int, category errors.Code) {
+	if mut unexpected := open_file_readonly(path, cfg) {
+		unexpected.destroy()
+		assert false
+	} else {
+		assert_err(err, code, category)
+	}
+}
+
+fn assert_file_bytes(path string, expected []u8) ! {
+	actual := os.read_bytes(path)!
+	defer {
+		unsafe { actual.free() }
+	}
+	assert pages.equal_bytes(actual, expected)
+}
+
 fn test_file_backed_buffered_vs_sync_and_reopen() ! {
 	if !os.exists('.build') {
 		os.mkdir('.build') or { errors.destroy_error(err) }

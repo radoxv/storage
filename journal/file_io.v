@@ -48,6 +48,7 @@ $if !windows {
 	const win_generic_write = u32(0x40000000)
 	const win_file_share_read = u32(0x00000001)
 	const win_file_share_write = u32(0x00000002)
+	const win_open_existing = u32(3)
 	const win_open_always = u32(4)
 	const win_create_always = u32(2)
 	const win_file_attribute_normal = u32(0x80)
@@ -151,6 +152,22 @@ $if !windows {
 				C.close(fd)
 				return err
 			}
+		}
+		return fd, sz
+	}
+
+	fn file_open_readonly_nix(path string) !(i32, u64) {
+		cpath := c_path_copy(path)!
+		defer {
+			unsafe { cpath.free() }
+		}
+		fd := C.open(&char(cpath.data), C.O_RDONLY | C.O_CLOEXEC, 0)
+		if fd < 0 {
+			return errors.new_literal(err_io_failed, .unavailable, 'failed to open journal file read-only')
+		}
+		sz := stat_file_size_nix(fd) or {
+			C.close(fd)
+			return err
 		}
 		return fd, sz
 	}
@@ -314,14 +331,22 @@ $if !windows {
 	}
 } $else {
 	fn file_open_win(path string) !(voidptr, u64) {
+		return file_open_access_win(path, win_generic_read | win_generic_write, win_open_always)
+	}
+
+	fn file_open_readonly_win(path string) !(voidptr, u64) {
+		return file_open_access_win(path, win_generic_read, win_open_existing)
+	}
+
+	fn file_open_access_win(path string, access u32, disposition u32) !(voidptr, u64) {
 		cpath := c_path_copy(path)!
 		unsafe { cpath.free() }
 		wpath := path.to_wide()
 		defer {
 			unsafe { free(voidptr(wpath)) }
 		}
-		h := C.CreateFileW(wpath, win_generic_read | win_generic_write, win_file_share_read | win_file_share_write,
-			unsafe { nil }, win_open_always, win_file_attribute_normal, unsafe { nil })
+		h := C.CreateFileW(wpath, access, win_file_share_read | win_file_share_write,
+			unsafe { nil }, disposition, win_file_attribute_normal, unsafe { nil })
 		if h == unsafe { nil } || h == voidptr(-1) {
 			return errors.new_literal(err_io_failed, .unavailable, 'CreateFileW failed')
 		}

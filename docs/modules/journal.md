@@ -90,7 +90,14 @@
 | `err_snapshot_misaligned` | `40111` | `.conflict` | Snapshot `journal_id` mismatch, `at_seq > last_seq`, or compaction past persisted snapshot |
 | `err_buffer_too_small` | `40112` | `.invalid_input` | Caller destination buffer too small |
 
+| `err_read_only` | `40113` | `.unsupported` | Mutation or `sync()` on a read-only journal |
+
 ## 4. Public API Surface
+
+Use `open_file_readonly` to inspect an existing journal without write access.
+It requires `.strict_fail` and a file-backed durability policy, rejects empty or
+corrupt files without repairing them, and does not establish a sync boundary
+(`synced_seq()` is zero). Do not modify the backing file while inspecting it.
 
 ```v
 pub const journal_header_magic = [u8(`J`), `R`, `H`, `D`]!
@@ -134,6 +141,7 @@ pub fn (mut c ReplayCursor) destroy()
 
 pub struct Journal { ... }
 pub fn open_file(path string, cfg JournalConfig) !Journal
+pub fn open_file_readonly(path string, cfg JournalConfig) !Journal
 pub fn open_memory(cfg JournalConfig) !Journal
 pub fn open_memory_from_bytes(raw []u8, cfg JournalConfig) !Journal
 pub fn (j &Journal) id() u64
