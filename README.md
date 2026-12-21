@@ -149,7 +149,7 @@ with `make lsan`).
 
 Pins live in [`.v-version`](.v-version), [`tools/v-commit`](tools/v-commit),
 [`vlint.toml`](vlint.toml), [`tools/drift/cli-version`](tools/drift/cli-version),
-and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (6 contracts / 66
+and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (6 contracts / 68
 cases). Install dependencies in `~/.vmodules` or as sibling
 checkouts.
 

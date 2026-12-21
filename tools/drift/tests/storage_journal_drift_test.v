@@ -253,10 +253,184 @@ fn observe_readonly_file(mut ctx drift_v.DriftContext, case_id string, live bool
 	}, writes)!
 }
 
+fn j_drift_file_cfg() journal.JournalConfig {
+	return journal.JournalConfig{
+		...j_mem_cfg(.strict_fail, 512, 8192)
+		durability: .fsync_full
+	}
+}
+
+$if windows {
+	fn C.GetProcessHandleCount(process voidptr, count &u32) i32
+}
+
+fn j_open_handle_count() !int {
+	$if windows {
+		mut count := u32(0)
+		if C.GetProcessHandleCount(C.GetCurrentProcess(), &count) == 0 {
+			return error('GetProcessHandleCount failed')
+		}
+		return int(count)
+	} $else {
+		$if linux {
+			handles := os.ls('/proc/self/fd')!
+			defer { unsafe { handles.free() } }
+			return handles.len
+		} $else {
+			handles := os.ls('/dev/fd')!
+			defer { unsafe { handles.free() } }
+			return handles.len
+		}
+	}
+}
+
+fn observe_readonly_hardening(mut ctx drift_v.DriftContext, case_id string) ! {
+	dir := '.build/drift_journal_ro_hardening_${os.getpid()}'
+	defer { unsafe { dir.free() } }
+	os.mkdir(dir)!
+	defer { os.rmdir_all(dir) or { errors.destroy_error(err) } }
+	path := '${dir}/journal'
+	missing := '${dir}/missing'
+	link := '${dir}/link'
+	defer {
+		unsafe {
+			path.free()
+			missing.free()
+			link.free()
+		}
+	}
+	cfg := j_drift_file_cfg()
+	mut missing_code := 0
+	mut missing_category := ''
+	if mut unexpected := journal.open_file_readonly(missing, cfg) {
+		unexpected.destroy()
+	} else {
+		missing_code = errors.code_of(err)
+		missing_category = errors.code_name(errors.category_of(err))
+		errors.destroy_error(err)
+	}
+	event := j_bytes_from_text('event')
+	defer { unsafe { event.free() } }
+	write_readonly_fixture(path, cfg, event)!
+	target := os.real_path(path)
+	defer { unsafe { target.free() } }
+	os.symlink(target, link)!
+	link_code := readonly_open_code(link, cfg)
+	dir_code := readonly_open_code(dir, cfg)
+	before := j_open_handle_count()!
+	mut reader := journal.open_file_readonly(path, cfg)!
+	defer { reader.destroy() }
+	after := j_open_handle_count()!
+	codes := readonly_guard_codes(mut reader, event)
+	defer { unsafe { codes.free() } }
+	missing_text := '${missing_code}'
+	defer { unsafe { missing_text.free() } }
+	record_readonly_observation(mut ctx, case_id, {
+		'ok':            json2.Any(missing_code == 0)
+		'error_code':    json2.Any(missing_text)
+		'category':      json2.Any(missing_category)
+		'int_output':    json2.Any(link_code)
+		'int_secondary': json2.Any(dir_code)
+		'bool_output':   json2.Any(before == after)
+		'items':         json2.Any(codes)
+	}, [])!
+}
+
+fn j_exclusive_open_code(path string, cfg journal.JournalConfig) int {
+	if mut opened := journal.open_file_exclusive(path, cfg) {
+		opened.destroy()
+		return 0
+	} else {
+		code := errors.code_of(err)
+		errors.destroy_error(err)
+		return code
+	}
+}
+
+fn observe_exclusive_compaction(mut ctx drift_v.DriftContext, case_id string) ! {
+	dir := '.build/drift_journal_exclusive_${os.getpid()}'
+	defer { unsafe { dir.free() } }
+	os.mkdir(dir)!
+	defer { os.rmdir_all(dir) or { errors.destroy_error(err) } }
+	path := '${dir}/journal'
+	tmp_path := '${path}.tmp'
+	lock_path := '${path}.lock'
+	sentinel := '${dir}/sentinel'
+	defer {
+		unsafe {
+			path.free()
+			tmp_path.free()
+			lock_path.free()
+			sentinel.free()
+		}
+	}
+	cfg := j_drift_file_cfg()
+	mut writer := journal.open_file_exclusive(path, cfg)!
+	defer { writer.destroy() }
+	initial_code := j_exclusive_open_code(path, cfg)
+	event := j_bytes_from_text('event')
+	snapshot := j_bytes_from_text(ctx.when_str(case_id, 'text_arg')!)
+	defer {
+		unsafe {
+			event.free()
+			snapshot.free()
+		}
+	}
+	writer.append(event)!
+	mut first := writer.snapshot(snapshot)!
+	first.destroy()
+	writer.append(event)!
+	os.write_file(tmp_path, 'stale-tmp')!
+	writer.compact_before(2)!
+	stale_replaced := !os.exists(tmp_path)
+	stale_code := j_exclusive_open_code(path, cfg)
+
+	os.write_file(sentinel, 'keep-me')!
+	target := os.real_path(sentinel)
+	defer { unsafe { target.free() } }
+	os.symlink(target, tmp_path)!
+	mut second := writer.snapshot(snapshot)!
+	second.destroy()
+	writer.compact_before(3)!
+	after := os.read_file(sentinel)!
+	defer { unsafe { after.free() } }
+	link_replaced := !os.is_link(tmp_path) && !os.exists(tmp_path) && after == 'keep-me'
+	link_code := j_exclusive_open_code(path, cfg)
+
+	writer.close()!
+	lock_preserved := os.exists(lock_path)
+	mut reopened := journal.open_file_exclusive(path, cfg)!
+	defer { reopened.destroy() }
+	mut saved := reopened.latest_snapshot()!
+	defer { saved.destroy() }
+	text := saved.payload_view().bytestr()
+	defer { unsafe { text.free() } }
+	mut codes := []json2.Any{cap: 1}
+	codes << json2.Any(link_code)
+	defer { unsafe { codes.free() } }
+	record_readonly_observation(mut ctx, case_id, {
+		'ok':             json2.Any(true)
+		'int_output':     json2.Any(initial_code)
+		'int_secondary':  json2.Any(stale_code)
+		'bool_output':    json2.Any(stale_replaced)
+		'bool_secondary': json2.Any(link_replaced && lock_preserved)
+		'text_output':    json2.Any(text)
+		'items':          json2.Any(codes)
+	}, [])!
+}
+
 fn run_journal_case(mut ctx drift_v.DriftContext, case_id string) ! {
 	op := ctx.when_str(case_id, 'operation')!
 	if op == 'journal_readonly_live' || op == 'journal_readonly_invalid_files' {
 		observe_readonly_file(mut ctx, case_id, op == 'journal_readonly_live')!
+		return
+	}
+	if op == 'journal_open_file_readonly_hardening' {
+		observe_readonly_hardening(mut ctx, case_id)!
+		return
+	}
+	if op == 'journal_open_file_exclusive_and_compact' {
+		observe_exclusive_compaction(mut ctx, case_id)!
 		return
 	}
 	mut ok := true
@@ -727,6 +901,8 @@ fn test_storage_journal_contract() ! {
 		'journal-compact-reopen-preserves-snapshot-suffix-and-next-seq',
 		'journal-readonly-rejects-writes-and-preserves-file',
 		'journal-readonly-rejects-missing-empty-and-torn-file',
+		'journal-open-file-readonly-hardening-not-found-and-symlink',
+		'journal-open-file-exclusive-lock-contention-and-compaction-recovery',
 	]
 	outcome := drift_v.run_drift_case(drift_v.RunOptions{
 		contract: 'storage-journal'
