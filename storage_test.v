@@ -655,6 +655,72 @@ fn test_file_store_exclusive_lock_checkpoint_reopen_and_corrupt_wal() ! {
 	st2.close()!
 }
 
+fn test_file_store_fsync_full_through_symlinked_directory() ! {
+	$if !windows {
+		dir := '.build/test_store_fsync_full_${os.getpid()}'
+		link := '${dir}/linked'
+		ensure_store_dir(dir)!
+		defer {
+			unlink_file_if_exists(link)
+			cleanup_test_store_dir(dir)
+			unsafe {
+				link.free()
+				dir.free()
+			}
+		}
+		os.symlink('.', link)!
+		base_cfg := file_store_cfg()
+		cfg := StoreConfig{
+			...base_cfg
+			durability: .fsync_full
+		}
+		ctx := bctx.background()
+		key := tbytes('key')
+		value := tbytes('checkpointed')
+		defer {
+			unsafe {
+				key.free()
+				value.free()
+			}
+		}
+		{
+			mut store := open_file(link, cfg)!
+			defer {
+				store.destroy()
+			}
+			mut tx := store.begin(&ctx, TxOptions{
+				access:     .read_write
+				isolation:  .snapshot_isolation
+				durability: .fsync_full
+			})!
+			defer {
+				tx.destroy()
+			}
+			tx.put(key, value)!
+			_ = tx.commit()!
+			_ = store.checkpoint(&ctx)!
+			store.close()!
+		}
+		mut reopened := open_file(link, cfg)!
+		defer {
+			reopened.destroy()
+		}
+		mut tx := reopened.begin(&ctx, TxOptions{
+			access:     .read_only
+			isolation:  .snapshot_isolation
+			durability: .fsync_full
+		})!
+		defer {
+			tx.destroy()
+		}
+		mut got := tx.get(key)!
+		defer {
+			got.destroy()
+		}
+		assert got.is_found() && pages.equal_bytes(got.value_view(), value)
+	}
+}
+
 fn test_export_images_into_leaves_both_buffers_unchanged_on_short_destination() ! {
 	cfg := mem_store_cfg()
 	mut st := open_memory(cfg)!

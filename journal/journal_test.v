@@ -1511,6 +1511,62 @@ fn test_open_file_readonly_blocks_mutations_and_edge_cases() ! {
 	}
 }
 
+fn test_journal_fsync_full_compaction_through_symlinked_directory() ! {
+	$if !windows {
+		if !os.exists('.build') {
+			mkdir_no_leak('.build')!
+		}
+		dir := '.build/test_journal_fsync_full_${os.getpid()}'
+		link := '${dir}/linked'
+		path := '${link}/events'
+		mkdir_no_leak(dir)!
+		defer {
+			unlink_if_any(path)
+			unlink_if_any(link)
+			os.rmdir(dir) or { errors.destroy_error(err) }
+			unsafe {
+				path.free()
+				link.free()
+				dir.free()
+			}
+		}
+		os.symlink('.', link)!
+		cfg := JournalConfig{
+			durability:       .fsync_full
+			checksum:         .crc32c
+			recovery:         .strict_fail
+			max_record_bytes: 512
+			max_total_bytes:  8192
+		}
+		payload := bytes_from_str('event')
+		defer {
+			unsafe { payload.free() }
+		}
+		{
+			mut j := open_file(path, cfg)!
+			defer {
+				j.destroy()
+			}
+			_ = j.append(payload)!
+			mut snap := j.snapshot(payload)!
+			snap.destroy()
+			_ = j.append(payload)!
+			_ = j.compact_before(2)!
+			j.close()!
+		}
+		mut reopened := open_file_readonly(path, cfg)!
+		defer {
+			reopened.destroy()
+		}
+		assert reopened.first_seq() == 2
+		mut record := reopened.read_seq(2)!
+		defer {
+			record.destroy()
+		}
+		assert record.payload_view() == payload
+	}
+}
+
 fn test_open_file_exclusive_lock_compaction_and_symlink_hardening() ! {
 	if !os.exists('.build') {
 		mkdir_no_leak('.build')!
