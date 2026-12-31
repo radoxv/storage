@@ -1493,6 +1493,13 @@ fn test_open_file_readonly_blocks_mutations_and_edge_cases() ! {
 		} else {
 			assert_err(err, err_io_failed, .unavailable)
 		}
+		if mut linked_writer := open_file(link_path, trunc_cfg) {
+			linked_writer.destroy()
+			assert false
+		} else {
+			assert_err(err, err_io_failed, .unavailable)
+		}
+		assert file_size_for_assert(jpath)! == torn_size
 		// Non-regular file (directory) fails closed (fstat / S_ISREG).
 		mkdir_no_leak(dir_path)!
 		if mut jd := open_file_readonly(dir_path, cfg) {

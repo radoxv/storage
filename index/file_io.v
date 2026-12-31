@@ -169,7 +169,7 @@ $if !windows {
 		defer {
 			unsafe { cdir.free() }
 		}
-		dfd := C.open(&char(cdir.data), C.O_RDONLY | C.O_CLOEXEC, 0)
+		dfd := C.open(&char(cdir.data), C.O_RDONLY | C.O_CLOEXEC | C.O_DIRECTORY | C.O_NOFOLLOW, 0)
 		if dfd < 0 {
 			return errors.new_literal(err_io_failed, .unavailable, 'failed to open parent directory for fsync')
 		}
@@ -234,7 +234,7 @@ $if !windows {
 		defer {
 			unsafe { cpath.free() }
 		}
-		fd := C.open(&char(cpath.data), C.O_RDONLY | C.O_CLOEXEC, 0)
+		fd := C.open(&char(cpath.data), C.O_RDONLY | C.O_CLOEXEC | C.O_NOFOLLOW, 0)
 		if fd < 0 {
 			if C.errno == C.ENOENT {
 				return errors.new_literal(err_not_found, .not_found, 'file not found')
@@ -286,12 +286,17 @@ $if !windows {
 		defer {
 			unsafe { cpath.free() }
 		}
-		flags := if create_new {
-			C.O_WRONLY | C.O_CREAT | C.O_EXCL | C.O_CLOEXEC
-		} else {
-			C.O_WRONLY | C.O_CREAT | C.O_TRUNC | C.O_CLOEXEC
+		flags := C.O_WRONLY | C.O_CLOEXEC | C.O_NOFOLLOW
+		mut fd := i32(-1)
+		if !create_new {
+			fd = C.open(&char(cpath.data), flags | C.O_TRUNC, 0)
 		}
-		fd := C.open(&char(cpath.data), flags, 0o644)
+		if create_new || (fd < 0 && C.errno == C.ENOENT) {
+			fd = C.open(&char(cpath.data), flags | C.O_CREAT | C.O_EXCL, 0o644)
+			if !create_new && fd < 0 && C.errno == C.EEXIST {
+				fd = C.open(&char(cpath.data), flags | C.O_TRUNC, 0)
+			}
+		}
 		if fd < 0 {
 			return errors.new_literal(err_io_failed, .unavailable, 'failed to open file for write')
 		}
@@ -628,7 +633,14 @@ fn idx_acquire_dir_lock(lock_path string) !DirLock {
 		defer {
 			unsafe { cpath.free() }
 		}
-		fd := C.open(&char(cpath.data), C.O_RDWR | C.O_CREAT | C.O_CLOEXEC, 0o644)
+		flags := C.O_RDWR | C.O_CLOEXEC | C.O_NOFOLLOW
+		mut fd := C.open(&char(cpath.data), flags, 0)
+		if fd < 0 && C.errno == C.ENOENT {
+			fd = C.open(&char(cpath.data), flags | C.O_CREAT | C.O_EXCL, 0o644)
+			if fd < 0 && C.errno == C.EEXIST {
+				fd = C.open(&char(cpath.data), flags, 0)
+			}
+		}
 		if fd < 0 {
 			return errors.new_literal(err_io_failed, .unavailable, 'failed to open lsm lock file')
 		}

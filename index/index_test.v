@@ -618,6 +618,33 @@ fn test_manifest_atomic_publish_and_faults() ! {
 	}
 	assert fm2.current_version() == 1
 	assert fm2.table_count() == 1
+
+	$if !windows {
+		link_path := join_path_owned(tmp_dir, 'MANIFEST.link')
+		defer {
+			idx_remove_file(link_path)
+			unsafe { link_path.free() }
+		}
+		os.symlink('MANIFEST', link_path)!
+		if _ := idx_write_file_sync(link_path, []u8{}, .buffered_write) {
+			assert false
+		} else {
+			assert errors.code_of(err) == err_io_failed
+			errors.destroy_error(err)
+		}
+		if mut linked := open_manifest_file(link_path, fcfg) {
+			linked.destroy()
+			assert false
+		} else {
+			assert errors.code_of(err) == err_io_failed
+			errors.destroy_error(err)
+		}
+		mut original := open_manifest_file(mpath, fcfg)!
+		defer {
+			original.destroy()
+		}
+		assert original.current_version() == 1
+	}
 }
 
 fn test_lsm_tombstones_snapshots_budget_and_dir_reopen() ! {

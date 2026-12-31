@@ -1113,8 +1113,41 @@ fn test_wal_file_path_owned_after_caller_frees_path_before_checkpoint() ! {
 		after_image:    v1
 	})!
 	l3 := w.append_commit(1)!
+
+	// A stale checkpoint temp entry is replaced without opening its target.
+	tmp_path := '${clean_path}.tmp'
+	defer {
+		unsafe { tmp_path.free() }
+	}
+	os.write_file(tmp_path, 'stale checkpoint')!
 	cr := w.checkpoint(&ctx, mut pg, l3, 0)!
 	assert cr.checkpoint_lsn.raw() == l3.raw()
+	assert !os.exists(tmp_path)
+
+	$if !windows {
+		sentinel := '${clean_path}.sentinel'
+		defer {
+			os.rm(sentinel) or { errors.destroy_error(err) }
+			unsafe { sentinel.free() }
+		}
+		os.write_file(sentinel, 'keep')!
+		os.symlink(sentinel, tmp_path)!
+		defer {
+			if os.exists(tmp_path) {
+				os.rm(tmp_path) or { errors.destroy_error(err) }
+			}
+		}
+		_ = w.append_begin(2)!
+		l4 := w.append_commit(2)!
+		cr2 := w.checkpoint(&ctx, mut pg, l4, 0)!
+		assert cr2.checkpoint_lsn.raw() == l4.raw()
+		assert !os.exists(tmp_path)
+		got := os.read_file(sentinel)!
+		defer {
+			unsafe { got.free() }
+		}
+		assert got == 'keep'
+	}
 }
 
 fn test_wal_checkpoint_protects_aborted_unrecovered_undo_and_no_floor_regression() ! {

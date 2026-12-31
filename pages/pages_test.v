@@ -388,6 +388,21 @@ fn test_file_backed_pager_and_inspect_mapped() ! {
 		checksum:     .crc32c
 		zero_on_free: true
 	}
+	$if !windows {
+		link_path := '.build/test_pager_link.db'
+		os.symlink('test_pager.db', link_path)!
+		defer {
+			os.rm(link_path) or { errors.destroy_error(err) }
+		}
+		if mut linked := open_file(link_path, cfg) {
+			linked.destroy()
+			assert false
+		} else {
+			assert errors.code_of(err) == err_io_failed
+			errors.destroy_error(err)
+		}
+		assert !os.exists(path)
+	}
 	mut pg := open_file(path, cfg)!
 	id := pg.allocate_page(.data_page)!
 	mut p := new_page(id, .data_page, 512)!

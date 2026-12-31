@@ -1068,6 +1068,19 @@ fn test_stale_lock_file_reopen_succeeds_and_missing_wal_rejected() ! {
 	st2.close()!
 	st2.destroy()
 
+	$if !windows {
+		os.rm(lock_path)!
+		os.symlink('store.wal', lock_path)!
+		if mut linked := open_file(dir, file_store_cfg()) {
+			linked.destroy()
+			assert false
+		} else {
+			assert errors.code_of(err) == err_io_failed
+			errors.destroy_error(err)
+		}
+		os.rm(lock_path)!
+	}
+
 	// Truncate store.wal to 0 bytes -> open_file must fail closed with err_corrupt
 	wal_path := join_store_path(dir, 'store.wal')
 	defer {

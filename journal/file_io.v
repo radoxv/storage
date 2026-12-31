@@ -165,7 +165,7 @@ $if !windows {
 		defer {
 			unsafe { cdir.free() }
 		}
-		dfd := C.open(&char(cdir.data), C.O_RDONLY | C.O_CLOEXEC, 0)
+		dfd := C.open(&char(cdir.data), C.O_RDONLY | C.O_CLOEXEC | C.O_DIRECTORY | C.O_NOFOLLOW, 0)
 		if dfd < 0 {
 			return errors.new_literal(err_io_failed, .unavailable, 'failed to open parent directory for fsync')
 		}
@@ -225,6 +225,18 @@ $if !windows {
 		return -1
 	}
 
+	fn open_or_create_nix(cpath &char, flags i32, mode u32) (i32, bool) {
+		mut fd := open_retry_eintr_nix(cpath, flags, 0)
+		missing := fd < 0 && C.errno == C.ENOENT
+		if missing {
+			fd = open_retry_eintr_nix(cpath, flags | C.O_CREAT | C.O_EXCL, mode)
+			if fd < 0 && C.errno == C.EEXIST {
+				fd = open_retry_eintr_nix(cpath, flags, 0)
+			}
+		}
+		return fd, missing
+	}
+
 	fn flock_retry_eintr_nix(fd i32, op i32) i32 {
 		for {
 			rc := C.flock(fd, op)
@@ -241,7 +253,7 @@ $if !windows {
 		defer {
 			unsafe { cpath.free() }
 		}
-		lfd := open_retry_eintr_nix(&char(cpath.data), C.O_RDWR | C.O_CREAT | C.O_CLOEXEC | C.O_NOFOLLOW | C.O_NONBLOCK,
+		lfd, _ := open_or_create_nix(&char(cpath.data), C.O_RDWR | C.O_CLOEXEC | C.O_NOFOLLOW | C.O_NONBLOCK,
 			0o600)
 		if lfd < 0 {
 			return errors.new_literal(err_io_failed, .unavailable, 'failed to open journal lock file')
@@ -309,13 +321,8 @@ $if !windows {
 		defer {
 			unsafe { cpath.free() }
 		}
-		mut existed := false
-		probe_fd := C.open(&char(cpath.data), C.O_RDONLY | C.O_CLOEXEC, 0)
-		if probe_fd >= 0 {
-			existed = true
-			C.close(probe_fd)
-		}
-		fd := C.open(&char(cpath.data), C.O_RDWR | C.O_CREAT | C.O_CLOEXEC, 0o644)
+		fd, missing := open_or_create_nix(&char(cpath.data), C.O_RDWR | C.O_CLOEXEC | C.O_NOFOLLOW,
+			0o644)
 		if fd < 0 {
 			return errors.new_literal(err_io_failed, .unavailable, 'failed to open journal file')
 		}
@@ -323,7 +330,7 @@ $if !windows {
 			C.close(fd)
 			return err
 		}
-		if !existed && sync_dir {
+		if missing && sync_dir {
 			sync_parent_dir_nix(path) or {
 				C.close(fd)
 				return err
@@ -393,7 +400,7 @@ $if !windows {
 		mut val := u64(0)
 		mut got := 0
 		urand_path := [u8(`/`), `d`, `e`, `v`, `/`, `u`, `r`, `a`, `n`, `d`, `o`, `m`, 0]!
-		fd := C.open(&char(&urand_path[0]), C.O_RDONLY | C.O_CLOEXEC, 0)
+		fd := C.open(&char(&urand_path[0]), C.O_RDONLY | C.O_CLOEXEC | C.O_NOFOLLOW, 0)
 		if fd >= 0 {
 			for got < 8 {
 				n := C.read(fd, unsafe { &u8(&val) + got }, uint(8 - got))

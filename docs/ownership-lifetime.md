@@ -43,10 +43,13 @@ ID/generation tokens (`PageId`, `FrameHandle`, `Lsn`, `CommitTicket`,
 4. `destroy()` closes any still-open OS descriptor, zeroes buffers where
    `zero_on_free` is set, frees all heap allocations, and resets internal state
    so repeated `destroy()` is strictly idempotent.
-5. On Linux/POSIX, file I/O uses `O_CLOEXEC`, `pread`/`pwrite`, `fdatasync`/
-   `fsync`, and `ftruncate`. On Windows, file I/O uses explicit Win32 handles
-   with `ReadFile`/`WriteFile`, `FlushFileBuffers`, and `SetEndOfFile`, freeing
-   any temporary wide-path allocations cleanly (`mem-to-wide-buf-leak`).
+5. On POSIX, storage descriptor opens use `O_CLOEXEC` and `O_NOFOLLOW` for
+   the final path component, and `O_CREAT | O_EXCL` for creation. Earlier
+   path components still follow normal POSIX resolution. File I/O uses
+   `pread`/`pwrite`, `fdatasync`/`fsync`, and `ftruncate`. On Windows, file I/O
+   uses explicit Win32 handles with `ReadFile`/`WriteFile`, `FlushFileBuffers`,
+   and `SetEndOfFile`, freeing any temporary wide-path allocations cleanly
+   (`mem-to-wide-buf-leak`).
 6. Atomic file replacement (`Manifest.publish`, `Journal.compact_before`,
    `Wal.checkpoint`) writes to a sibling temporary file, calls `fsync` on the
    temp fd, atomically replaces the target path, and under `.fsync_full` on
