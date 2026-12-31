@@ -99,7 +99,8 @@ $if !windows {
 		defer {
 			unsafe { cdir.free() }
 		}
-		dfd := C.open(&char(cdir.data), C.O_RDONLY | C.O_CLOEXEC | C.O_DIRECTORY | C.O_NOFOLLOW, 0)
+		// vlint:allow(ffi-open-missing-nofollow): Directory fd is used only for fsync after file open/rename already resolved the parent path; symlinked data dirs must work.
+		dfd := C.open(&char(cdir.data), C.O_RDONLY | C.O_CLOEXEC | C.O_DIRECTORY, 0)
 		if dfd < 0 {
 			return errors.new_literal(err_io_failed, .unavailable, 'failed to open parent directory for fsync')
 		}

@@ -4,6 +4,7 @@ User-visible changes, newest release first.
 
 ## [Unreleased]
 
+- **POSIX durability:** allow `.fsync_full` through symlinked data directories while still rejecting symlinks at the final component of storage file and lock paths.
 - **POSIX file I/O:** reject symlinks at the final component of storage file and lock opens, and exclusively create files and replacement temporaries without changing normal reopen or crash recovery.
 - **Tooling:** adopt the 96-rule `vlint` 0.5.4 `gc-none-v053` template, pin DRIFT 0.19.0, and update the shared CI and release workflows to v1.0.11.
 

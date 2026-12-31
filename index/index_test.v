@@ -647,6 +647,47 @@ fn test_manifest_atomic_publish_and_faults() ! {
 	}
 }
 
+fn test_manifest_fsync_full_publish_through_symlinked_directory() ! {
+	$if !windows {
+		dir := '.build/test_manifest_fsync_full_${os.getpid()}'
+		link := '${dir}/linked'
+		path := '${link}/MANIFEST'
+		idx_ensure_dir(dir)!
+		defer {
+			idx_remove_file(path)
+			idx_remove_file(link)
+			os.rmdir(dir) or { errors.destroy_error(err) }
+			unsafe {
+				path.free()
+				link.free()
+				dir.free()
+			}
+		}
+		os.symlink('.', link)!
+		cfg := ManifestConfig{
+			durability:             .fsync_full
+			checksum:               .crc32c
+			max_tables_per_version: 4
+		}
+		{
+			mut manifest := open_manifest_file(path, cfg)!
+			defer {
+				manifest.destroy()
+			}
+			ver := ManifestVersion{
+				version:       1
+				next_table_id: 2
+			}
+			manifest.publish(&ver, []u64{})!
+		}
+		mut reopened := open_manifest_file(path, cfg)!
+		defer {
+			reopened.destroy()
+		}
+		assert reopened.current_version() == 1
+	}
+}
+
 fn test_lsm_tombstones_snapshots_budget_and_dir_reopen() ! {
 	// In-memory LSM with snapshots, tombstones, and budget
 	mut lsm := open_lsm_memory(make_lsm_cfg(8, 4096, 2))!
