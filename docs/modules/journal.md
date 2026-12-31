@@ -73,6 +73,21 @@
 | `32` | `payload_len` | `payload` | checkpoint state bytes |
 | `32 + payload_len` | 4 | `payload_crc32c` | CRC32C over `[0 .. 32 + payload_len)` |
 
+### Inspection pins and raw images
+
+`pin_inspection() !InspectionPin` protects records and snapshot frames on the
+open journal. Compaction rewrites frame offsets and can remove old snapshot
+frames, so `compact_before` rejects while pinned with `err_inspection_pinned`
+(`40116`). Only one pin can be active; `unpin_inspection` rejects stale or
+foreign pins with `err_invalid_inspection_pin` (`40115`).
+
+`freeze_snapshot_into(mut dst) !FrozenJournalSnapshot` copies the valid raw
+image without changing sync state. The result gives the byte length, last
+sequence, and CRC32C over the copied prefix. A failed copy leaves the
+destination unchanged. The source must be single-owner or externally
+synchronized, including against other handles or processes; the token is
+not a file lock.
+
 ## 3. Error Codes (`40100..40199`)
 
 | Constant | Code | `base.errors.Code` | Condition |

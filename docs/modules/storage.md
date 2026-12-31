@@ -57,6 +57,32 @@
    even after yielding initial rows, returning `(Row{}, false)` strictly on
    clean end-of-range.
 
+### Recovery epochs and transaction audit
+
+`Store.pin_recovery_epoch(ts) !RecoveryPin` pins a retained commit epoch;
+`Store.unpin_recovery_epoch(pin) !` releases that token once. Recovery pins
+are bounded independently by `StoreConfig.max_active_snapshots`. Multiple
+tokens for the same timestamp share one index. Vacuum preserves the visible
+pre-image at the oldest pinned epoch and every version and tombstone at or
+above it. Pins are scoped to one open instance and do not survive restart.
+
+`Store.get_at(key, ts) !GetResult` reads the last committed version at or before
+`ts`. A tombstone or a key not yet inserted returns not found. The returned
+value is owned by the caller. A pinned epoch has no version-chain traversal
+(expected O(1) lookup in version count, plus key hashing and value copying);
+index construction walks the live record slots once and borrows retained
+values. Unpinned epochs use a binary search of retained versions. Timestamps
+below the compacted history floor, before the baseline established by reopen,
+or ahead of the visible timestamp are errors.
+
+`Transaction.commit_with_bitmap_diff() !(u64, pages.PageBitmapDiff)` uses
+the same commit and durability path as `commit()`. The diff reports **WAL
+target page IDs**, not physical pager I/O: a nonempty KV commit dirties the
+existing KV batch target (page ID `1`); it allocates and frees no WAL targets.
+Read-only and empty commits produce empty sets. Physical `data.pages` changes
+are performed by `Store.checkpoint()` and are never attributed to a later
+transaction. The caller destroys the returned diff.
+
 ## 2. Error Codes (`40000..40099`)
 
 | Constant | Code | `base.errors.Code` | Condition |
@@ -76,9 +102,10 @@
 | `err_invalid_context` | `40013` | `.invalid_input` | Uninitialized `base.context.Context` |
 | `err_limit_exceeded` | `40014` | `.limit_exceeded` | Key/value/savepoint/scan/max-keys/max-txs limit exceeded |
 | `err_invalid_key` | `40015` | `.invalid_input` | Empty key or invalid range bounds |
-| `err_invalid_horizon` | `40016` | `.invalid_input` | Invalid `vacuum` horizon (`0` or `> current_ts`) |
+| `err_invalid_horizon` | `40016` | `.invalid_input` | Invalid `vacuum` horizon (`0` or `> current_ts`) or recovery timestamp outside retained history |
 | `err_fenced` | `40017` | `.unavailable` | Store fenced after post-commit sync failure; reopen/recover required |
 | `err_buffer_too_small` | `40018` | `.invalid_input` | `export_images_into` destination too small; neither buffer is modified |
+| `err_invalid_recovery_pin` | `40019` | `.invalid_input` | Zero, released, or foreign recovery pin |
 
 ## 3. Public API Surface
 

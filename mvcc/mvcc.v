@@ -648,25 +648,29 @@ const bucket_tombstone = -2
 @[heap]
 struct MvccState {
 mut:
-	mtx              &sync.Mutex = unsafe { nil }
-	sid              u64
-	cfg              MvccConfig
-	visible_ts       u64
-	max_published_ts u64
-	max_assigned_ts  u64
-	next_tx_id       u64 = 1
-	next_snap_id     u64 = 1
-	next_prep_id     u64 = 1
-	records          []&KeyRecord
-	free_slots       []int
-	live_key_count   int
-	buckets          []int
-	bucket_used      int
-	snap_pins        []PinEntry
-	tx_pins          []PinEntry
-	pending_preps    []PendingPrep
-	closed           bool
-	ref_count        u64
+	mtx               &sync.Mutex = unsafe { nil }
+	sid               u64
+	cfg               MvccConfig
+	visible_ts        u64
+	max_published_ts  u64
+	max_assigned_ts   u64
+	next_tx_id        u64 = 1
+	next_snap_id      u64 = 1
+	next_prep_id      u64 = 1
+	records           []&KeyRecord
+	free_slots        []int
+	live_key_count    int
+	buckets           []int
+	bucket_used       int
+	snap_pins         []PinEntry
+	tx_pins           []PinEntry
+	pending_preps     []PendingPrep
+	recovery_pins     []PinEntry
+	recovery_epochs   map[u64]RecoveryEpoch
+	next_recovery_id  u64 = 1
+	compacted_horizon u64
+	closed            bool
+	ref_count         u64
 }
 
 fn recompute_visible_ts(mut st MvccState) {
@@ -722,6 +726,13 @@ fn release_mvcc_state(st_in &MvccState) {
 	}
 	if st.pending_preps.cap > 0 {
 		unsafe { st.pending_preps.free() }
+	}
+	for _, mut epoch in st.recovery_epochs {
+		epoch.destroy()
+	}
+	unsafe { st.recovery_epochs.free() }
+	if st.recovery_pins.cap > 0 {
+		unsafe { st.recovery_pins.free() }
 	}
 	unsafe { free(st) }
 }
@@ -1109,19 +1120,19 @@ pub fn (s &MvccStore) current_ts() u64 {
 	return ts
 }
 
-// active_pin_count returns the number of currently active pinned snapshots and transactions.
+// active_pin_count returns the number of pinned snapshots, transactions, and recovery epochs.
 pub fn (s &MvccStore) active_pin_count() int {
 	if !s.initialized || s.state == unsafe { nil } {
 		return 0
 	}
 	mut st := s.state
 	st.mtx.lock()
-	cnt := st.snap_pins.len + st.tx_pins.len
+	cnt := st.snap_pins.len + st.tx_pins.len + st.recovery_pins.len
 	st.mtx.unlock()
 	return cnt
 }
 
-// oldest_active_pin returns the minimum pinned timestamp across active snapshots/txs,
+// oldest_active_pin returns the minimum timestamp across snapshot, transaction, and recovery pins,
 // or none when zero pins are active (explicitly distinguishing 0 pins from a pin at ts == 0).
 pub fn (s &MvccStore) oldest_active_pin() ?u64 {
 	if !s.initialized || s.state == unsafe { nil } {
@@ -1129,7 +1140,8 @@ pub fn (s &MvccStore) oldest_active_pin() ?u64 {
 	}
 	mut st := s.state
 	st.mtx.lock()
-	if st.snap_pins.len == 0 && st.tx_pins.len == 0 && st.pending_preps.len == 0 {
+	if st.snap_pins.len == 0 && st.tx_pins.len == 0 && st.pending_preps.len == 0
+		&& st.recovery_pins.len == 0 {
 		st.mtx.unlock()
 		return none
 	}
@@ -1148,6 +1160,11 @@ pub fn (s &MvccStore) oldest_active_pin() ?u64 {
 		p := if st.pending_preps[i].cts > 0 { st.pending_preps[i].cts - 1 } else { u64(0) }
 		if p < min_ts {
 			min_ts = p
+		}
+	}
+	for pin in st.recovery_pins {
+		if pin.ts < min_ts {
+			min_ts = pin.ts
 		}
 	}
 	st.mtx.unlock()
@@ -1195,6 +1212,11 @@ pub fn (mut s MvccStore) restore_committed(key []u8, value []u8, commit_ts u64, 
 	}
 	if st.closed {
 		return errors.new_literal(err_closed, .closed, 'mvcc store is closed')
+	}
+	for pin in st.recovery_pins {
+		if commit_ts <= pin.ts {
+			return errors.new_literal(err_invalid_horizon, .conflict, 'restore would rewrite a pinned recovery epoch')
+		}
 	}
 	mut rec := st.get_or_create_record(key)!
 	rec.chain.insert_ordered_committed(1, commit_ts, deleted, value)!
@@ -2064,7 +2086,7 @@ pub fn (mut s MvccStore) vacuum(requested_horizon u64) !VacuumReport {
 		return errors.new_literal(err_invalid_horizon, .invalid_input, 'invalid vacuum horizon')
 	}
 
-	active_pins_count := st.snap_pins.len + st.tx_pins.len
+	active_pins_count := st.snap_pins.len + st.tx_pins.len + st.recovery_pins.len
 	total_pin_entries := active_pins_count + st.pending_preps.len
 	mut pins := []u64{cap: total_pin_entries}
 	defer {
@@ -2072,7 +2094,14 @@ pub fn (mut s MvccStore) vacuum(requested_horizon u64) !VacuumReport {
 			unsafe { pins.free() }
 		}
 	}
-	mut min_pin := max_u64
+	mut min_recovery := max_u64
+	for pin in st.recovery_pins {
+		pins << pin.ts
+		if pin.ts < min_recovery {
+			min_recovery = pin.ts
+		}
+	}
+	mut min_pin := min_recovery
 	for i in 0 .. st.snap_pins.len {
 		p := st.snap_pins[i].ts
 		pins << p
@@ -2099,6 +2128,11 @@ pub fn (mut s MvccStore) vacuum(requested_horizon u64) !VacuumReport {
 	} else {
 		min_pin
 	}
+	history_horizon := if min_recovery < requested_horizon {
+		min_recovery
+	} else {
+		requested_horizon
+	}
 
 	mut reclaimed := u64(0)
 	mut remaining := u64(0)
@@ -2113,8 +2147,9 @@ pub fn (mut s MvccStore) vacuum(requested_horizon u64) !VacuumReport {
 			mut prev_retained_ts := rec.chain.versions[0].ts_val
 			for j := 1; j < rec.chain.versions.len; j++ {
 				v_ts := rec.chain.versions[j].ts_val
-				can_reclaim := v_ts <= requested_horizon
-					&& prev_retained_ts <= requested_horizon
+				can_reclaim := v_ts <= history_horizon
+					&& (st.recovery_pins.len == 0 || v_ts < min_recovery)
+					&& prev_retained_ts <= history_horizon
 					&& !pin_needs_older_version(pins, v_ts, prev_retained_ts)
 				if can_reclaim {
 					rec.chain.versions[j].destroy()
@@ -2131,7 +2166,9 @@ pub fn (mut s MvccStore) vacuum(requested_horizon u64) !VacuumReport {
 		}
 
 		if rec.chain.versions.len == 1 && rec.chain.versions[0].del
-			&& rec.chain.versions[0].ts_val <= requested_horizon && rec.locked_by_prep == 0
+			&& rec.chain.versions[0].ts_val <= history_horizon
+			&& (st.recovery_pins.len == 0 || rec.chain.versions[0].ts_val < min_recovery)
+			&& rec.locked_by_prep == 0
 			&& !any_pin_below(pins, rec.chain.versions[0].ts_val) {
 			rec.chain.versions[0].destroy()
 			rec.chain.versions.trim(0)
@@ -2143,6 +2180,9 @@ pub fn (mut s MvccStore) vacuum(requested_horizon u64) !VacuumReport {
 		remaining += u64(rec.chain.versions.len)
 	}
 
+	if history_horizon > st.compacted_horizon {
+		st.compacted_horizon = history_horizon
+	}
 	return VacuumReport{
 		requested_horizon:  requested_horizon
 		effective_horizon:  effective_horizon

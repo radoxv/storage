@@ -6,6 +6,7 @@ import os
 import storage.mvcc
 import storage.pages
 import storage.wal
+import sync
 
 fn tbytes(s string) []u8 {
 	mut out := []u8{len: s.len, cap: s.len}
@@ -73,6 +74,147 @@ fn ro_mem_opts() TxOptions {
 		isolation:  .snapshot_isolation
 		durability: .memory_only
 	}
+}
+
+fn recovery_write(mut st Store, ctx &bctx.Context, key []u8, value []u8) !u64 {
+	mut tx := st.begin(ctx, rw_mem_opts())!
+	defer { tx.destroy() }
+	tx.put(key, value)!
+	return tx.commit()
+}
+
+fn assert_recovery_value(mut st Store, key []u8, ts u64, expected []u8) ! {
+	mut got := st.get_at(key, ts)!
+	defer { got.destroy() }
+	assert got.is_found()
+	assert pages.equal_bytes(got.value_view(), expected)
+}
+
+fn test_recovery_epoch_retains_newer_history_and_rejects_stale_tokens() ! {
+	ctx := bctx.background()
+	key := [u8(`k`)]
+	one := [u8(`1`)]
+	two := [u8(`2`)]
+	three := [u8(`3`)]
+	defer {
+		unsafe {
+			key.free()
+			one.free()
+			two.free()
+			three.free()
+		}
+	}
+	mut st := open_memory(mem_store_cfg())!
+	mut other := open_memory(mem_store_cfg())!
+	defer {
+		st.destroy()
+		other.destroy()
+	}
+	genesis := st.pin_recovery_epoch(0)!
+	first := recovery_write(mut st, &ctx, key, one)!
+	pin_first := st.pin_recovery_epoch(first)!
+	duplicate := st.pin_recovery_epoch(first)!
+	second := recovery_write(mut st, &ctx, key, two)!
+	pin_second := st.pin_recovery_epoch(second)!
+	third := recovery_write(mut st, &ctx, key, three)!
+	assert st.vacuum(&ctx, third)!.effective_horizon == 0
+	mut absent := st.get_at(key, 0)!
+	assert !absent.is_found()
+	absent.destroy()
+	st.unpin_recovery_epoch(genesis)!
+	mut foreign_rejected := false
+	other.unpin_recovery_epoch(pin_first) or {
+		assert errors.code_of(err) == err_invalid_recovery_pin
+		errors.destroy_error(err)
+		foreign_rejected = true
+	}
+	assert foreign_rejected
+	st.unpin_recovery_epoch(pin_first)!
+	mut stale_rejected := false
+	st.unpin_recovery_epoch(pin_first) or {
+		assert errors.code_of(err) == err_invalid_recovery_pin
+		errors.destroy_error(err)
+		stale_rejected = true
+	}
+	assert stale_rejected
+	assert st.vacuum(&ctx, third)!.effective_horizon == first
+	assert_recovery_value(mut st, key, first, one)!
+	assert_recovery_value(mut st, key, second, two)!
+	assert_recovery_value(mut st, key, third, three)!
+	st.unpin_recovery_epoch(duplicate)!
+	assert st.vacuum(&ctx, third)!.effective_horizon == second
+	assert_recovery_value(mut st, key, second, two)!
+	st.unpin_recovery_epoch(pin_second)!
+	assert st.vacuum(&ctx, third)!.effective_horizon == third
+	if mut old := st.get_at(key, second) {
+		old.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_horizon
+		errors.destroy_error(err)
+	}
+	assert_recovery_value(mut st, key, third, three)!
+}
+
+fn test_recovery_pin_capacity_and_commit_audit_noop_or_conflict() ! {
+	ctx := bctx.background()
+	cfg := mem_store_cfg()
+	mut st := &Store{}
+	defer {
+		st.destroy()
+		unsafe { free(st) }
+	}
+	unsafe { *st = open_memory(cfg)! }
+	mut pins := []RecoveryPin{cap: cfg.max_active_snapshots}
+	defer {
+		unsafe { pins.free() }
+	}
+	for _ in 0 .. cfg.max_active_snapshots {
+		pins << st.pin_recovery_epoch(0)!
+	}
+	if _ := st.pin_recovery_epoch(0) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+	for pin in pins {
+		st.unpin_recovery_epoch(pin)!
+	}
+	key := [u8(`k`)]
+	val := [u8(`v`)]
+	defer {
+		unsafe {
+			key.free()
+			val.free()
+		}
+	}
+	mut losing := st.begin(&ctx, rw_mem_opts())!
+	defer { losing.destroy() }
+	losing.put(key, val)!
+	mut winner := st.begin(&ctx, rw_mem_opts())!
+	defer { winner.destroy() }
+	winner.put(key, val)!
+	winning, mut changes := winner.commit_with_bitmap_diff()!
+	defer { changes.destroy() }
+	assert changes.dirtied.is_set(pages.new_page_id(1)!)
+	assert changes.dirtied.bit_count() == 1
+	assert changes.allocated.bit_count() == 0 && changes.freed.bit_count() == 0
+	before_lsn := st.stats().durable_lsn
+	if _, mut rejected := losing.commit_with_bitmap_diff() {
+		rejected.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_conflict
+		errors.destroy_error(err)
+	}
+	mut no_op := st.begin(&ctx, ro_mem_opts())!
+	defer { no_op.destroy() }
+	commit_ts, mut empty := no_op.commit_with_bitmap_diff()!
+	defer { empty.destroy() }
+	assert commit_ts == winning
+	assert empty.allocated.bit_count() + empty.dirtied.bit_count() + empty.freed.bit_count() == 0
+	assert st.stats().durable_lsn == before_lsn
 }
 
 fn test_zero_value_and_invalid_config_rejected() ! {
@@ -633,6 +775,14 @@ fn test_file_store_exclusive_lock_checkpoint_reopen_and_corrupt_wal() ! {
 	defer {
 		st2.destroy()
 	}
+	now := st2.current_ts()
+	assert_recovery_value(mut st2, k1, now, v1)!
+	if _ := st2.pin_recovery_epoch(now - 1) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_horizon
+		errors.destroy_error(err)
+	}
 	mut rtx := st2.begin(&ctx, TxOptions{
 		access:     .read_only
 		isolation:  .snapshot_isolation
@@ -828,6 +978,112 @@ fn test_concurrent_transactions_tsan() ! {
 	h2 := st.clone_handle()!
 	run_concurrent_store_workers(h1, h2)
 	assert st.stats().committed_txs == 40
+}
+
+fn recovery_pin_writer(handle Store, mut start sync.Semaphore, key_byte u8) bool {
+	mut st := handle
+	ctx := bctx.background()
+	key := [key_byte]
+	value := [u8(`n`)]
+	defer {
+		unsafe {
+			key.free()
+			value.free()
+		}
+	}
+	start.wait()
+	for _ in 0 .. 20 {
+		recovery_write(mut st, &ctx, key, value) or {
+			errors.destroy_error(err)
+			return false
+		}
+	}
+	return true
+}
+
+fn recovery_pin_reader(handle Store, mut start sync.Semaphore, epoch u64) bool {
+	mut st := handle
+	key := [u8(`k`)]
+	expected := [u8(`o`)]
+	defer {
+		unsafe {
+			key.free()
+			expected.free()
+		}
+	}
+	start.wait()
+	for _ in 0 .. 40 {
+		assert_recovery_value(mut st, key, epoch, expected) or {
+			errors.destroy_error(err)
+			return false
+		}
+	}
+	return true
+}
+
+fn recovery_pin_vacuumer(handle Store, mut start sync.Semaphore, epoch u64) bool {
+	mut st := handle
+	ctx := bctx.background()
+	start.wait()
+	for _ in 0 .. 40 {
+		report := st.vacuum(&ctx, st.current_ts()) or {
+			errors.destroy_error(err)
+			return false
+		}
+		if report.effective_horizon != epoch || report.reclaimed_versions != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+fn run_concurrent_recovery_pin_workers(w1 Store, w2 Store, reader Store, vacuum Store, epoch u64) {
+	mut start := sync.new_semaphore()
+	defer {
+		start.destroy()
+		unsafe { free(start) }
+	}
+	first := spawn recovery_pin_writer(w1, mut start, `k`)
+	second := spawn recovery_pin_writer(w2, mut start, `j`)
+	read := spawn recovery_pin_reader(reader, mut start, epoch)
+	reclaim := spawn recovery_pin_vacuumer(vacuum, mut start, epoch)
+	for _ in 0 .. 4 {
+		start.post()
+	}
+	first_ok := first.wait()
+	second_ok := second.wait()
+	read_ok := read.wait()
+	reclaim_ok := reclaim.wait()
+	assert first_ok && second_ok && read_ok && reclaim_ok
+}
+
+fn test_concurrent_recovery_pin_commits_reads_and_vacuum_tsan() ! {
+	mut st := open_memory(mem_store_cfg())!
+	defer { st.destroy() }
+	key := [u8(`k`)]
+	original := [u8(`o`)]
+	defer {
+		unsafe {
+			key.free()
+			original.free()
+		}
+	}
+	ctx := bctx.background()
+	epoch := recovery_write(mut st, &ctx, key, original)!
+	pin := st.pin_recovery_epoch(epoch)!
+	mut w1 := st.clone_handle()!
+	defer { w1.destroy() }
+	mut w2 := st.clone_handle()!
+	defer { w2.destroy() }
+	mut reader := st.clone_handle()!
+	defer { reader.destroy() }
+	mut vacuum := st.clone_handle()!
+	defer { vacuum.destroy() }
+	run_concurrent_recovery_pin_workers(w1, w2, reader, vacuum, epoch)
+	assert st.current_ts() == epoch + 40
+	assert_recovery_value(mut st, key, epoch, original)!
+	st.unpin_recovery_epoch(pin)!
+	assert st.vacuum(&ctx, st.current_ts())!.reclaimed_versions == 39
 }
 
 fn test_failed_commit_near_max_wal_or_sticky_write_fault_fences_cleanly() ! {

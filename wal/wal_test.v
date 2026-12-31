@@ -34,6 +34,75 @@ fn bytes_from_str(s string) []u8 {
 	return out
 }
 
+fn test_inspection_freeze_file_and_reject_stale_token() ! {
+	ctx := bctx.background()
+	path := '.build/test_wal_inspection_${os.getpid()}.wal'
+	defer {
+		os.rm(path) or { errors.destroy_error(err) }
+		unsafe { path.free() }
+	}
+	cfg := mem_wal_cfg(2048, 32768, .strict_fail)
+	mut log := open_file(path, 0, cfg)!
+	mut pg := pages.open_memory(mem_pager_cfg(512, 8))!
+	defer {
+		log.destroy()
+		pg.destroy()
+	}
+	first := log.append_begin(1)!
+	last := log.append_commit(1)!
+	log.flush_to(last)!
+	pin := log.pin_inspection_lsn()!
+	assert pin.retain_from_lsn() == first
+	if _ := log.pin_inspection_lsn() {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_inspection_pinned
+		errors.destroy_error(err)
+	}
+	checkpoint := log.checkpoint(&ctx, mut pg, first, 0)!
+	assert checkpoint.truncated_recs == 0
+	mut bytes := []u8{len: int(log.size_bytes()) + 1, init: 0xee}
+	defer {
+		unsafe { bytes.free() }
+	}
+	mut short := unsafe { bytes[..1] }
+	if _ := log.freeze_snapshot_into(mut short) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_buffer_too_small
+		errors.destroy_error(err)
+	}
+	assert bytes[0] == 0xee
+	// Force a short underlying read after a successful size preflight.
+	log.file_len++
+	mut read_rejected := false
+	log.freeze_snapshot_into(mut bytes) or {
+		assert errors.code_of(err) == err_corrupt_record
+		errors.destroy_error(err)
+		read_rejected = true
+	}
+	log.file_len--
+	assert read_rejected
+	for byte in bytes {
+		assert byte == 0xee
+	}
+	frozen := log.freeze_snapshot_into(mut bytes)!
+	assert frozen.last_lsn == log.last_lsn()
+	assert frozen.byte_len + 1 == bytes.len
+	assert frozen.crc32c == pages.crc32c(bytes[..frozen.byte_len])
+	assert bytes[frozen.byte_len] == 0xee
+	log.unpin_inspection(pin)!
+	next_pin := log.pin_inspection_lsn()!
+	mut rejected := false
+	log.unpin_inspection(pin) or {
+		assert errors.code_of(err) == err_invalid_inspection_pin
+		errors.destroy_error(err)
+		rejected = true
+	}
+	assert rejected
+	log.unpin_inspection(next_pin)!
+}
+
 fn test_wal_config_and_zero_value_fail_closed() ! {
 	bad_cfg := WalConfig{
 		durability:       .unset

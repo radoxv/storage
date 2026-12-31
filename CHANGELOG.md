@@ -5,6 +5,8 @@ User-visible changes, newest release first.
 ## [Unreleased]
 
 - **CI:** `make restart-check` verifies committed KV recovery and WAL undo of an uncommitted page across real process kills and reopens.
+- **Recovery and audit:** Pin historical Store epochs across vacuum, freeze WAL and journal images with CRC32C, and opt into exact transaction WAL-target page bitmaps.
+- **CI:** Shared workflows v1.0.12 gate Linux V line coverage per source file while retaining restart verification.
 
 ## 0.2.3
 
