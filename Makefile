@@ -17,7 +17,7 @@ FMT_TARGETS := $(wildcard *.v) $(MODULE_DIRS) examples
 VMODULES_PATH := $(shell dirname '$(CURDIR)'):$(HOME)/.vmodules
 VMOD_ROOT := $(CURDIR)/.build/vmodules
 VMODULES_PATH := $(VMOD_ROOT):$(VMODULES_PATH)
-# Runtime V sources are instrumented on Linux; the baseline minimum was 54.55%.
+# The Linux native suite gates line coverage independently for each runtime V source.
 COVERAGE_FILES := $(filter-out %_test.v,$(wildcard *.v $(addsuffix /*.v,$(MODULE_DIRS))))
 
 .PHONY: vmod-shim test coverage fmt vet lsan tsan lint check-imports check-docs ext-probe restart-check drift-check drift-gate bridge-provenance check package clean
@@ -38,7 +38,7 @@ coverage: vmod-shim
 	'$(V)' cover --json .build/cover/report.json .build/cover
 	@expected=(); for file in $(COVERAGE_FILES); do \
 		path=$$(realpath -e -- "$$file"); expected+=(--expect "$$path"); \
-	done; python3 tools/check_v_coverage.py .build/cover/report.json --fail-under 54 "$${expected[@]}"
+	done; python3 tools/check_v_coverage.py .build/cover/report.json --fail-under 65 "$${expected[@]}"
 
 fmt:
 	'$(V)' fmt -verify $(FMT_TARGETS)

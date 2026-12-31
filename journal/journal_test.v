@@ -417,6 +417,94 @@ fn assert_file_bytes(path string, expected []u8) ! {
 	assert pages.equal_bytes(actual, expected)
 }
 
+fn test_file_tail_recovery_truncates_only_the_corrupt_crc_frame() ! {
+	if !os.exists('.build') {
+		mkdir_no_leak('.build')!
+	}
+	path := '.build/test_journal_repair_crc.jrnl'
+	unlink_if_any(path)
+	defer {
+		unlink_if_any(path)
+	}
+	cfg := JournalConfig{
+		durability:       .fsync_full
+		checksum:         .crc32c
+		recovery:         .strict_fail
+		max_record_bytes: 256
+		max_total_bytes:  4096
+	}
+	payload := bytes_from_str('record')
+	defer {
+		unsafe { payload.free() }
+	}
+	mut writer := open_file(path, cfg)!
+	defer {
+		writer.destroy()
+	}
+	writer.append(payload)!
+	valid_bytes := writer.size_bytes()
+	writer.append(payload)!
+	writer.close()!
+	mut raw := os.read_bytes(path)!
+	defer {
+		unsafe { raw.free() }
+	}
+	raw[raw.len - 1] ^= 1
+	{
+		mut file := os.create(path)!
+		defer {
+			file.close()
+		}
+		assert file.write(raw)! == raw.len
+	}
+	if mut rejected := open_file(path, cfg) {
+		rejected.destroy()
+		assert false
+	} else {
+		assert_err(err, err_corrupt_record, .corrupt)
+	}
+	assert_file_bytes(path, raw)!
+	$if !windows {
+		cpath := c_path_copy(path)!
+		defer {
+			unsafe { cpath.free() }
+		}
+		fd := C.open(&char(cpath.data), C.O_RDONLY | C.O_CLOEXEC | C.O_NOFOLLOW, 0)
+		assert fd >= 0
+		defer {
+			file_close_nix(fd) or { panic(err) }
+		}
+		if _ := file_truncate_nix(fd, valid_bytes) {
+			assert false
+		} else {
+			assert_err(err, err_io_failed, .unavailable)
+		}
+		assert_file_bytes(path, raw)!
+	}
+	mut repaired := open_file(path, JournalConfig{ ...cfg, recovery: .truncate_corrupt_tail })!
+	defer {
+		repaired.destroy()
+	}
+	report := repaired.recovery_report()
+	assert report.had_corrupt_tail && report.valid_bytes == valid_bytes
+	assert report.truncated_tail_bytes == u64(raw.len) - valid_bytes
+	assert report.valid_records == 1 && report.last_seq == 1 && report.next_seq == 2
+	assert_file_bytes(path, raw[..int(valid_bytes)])!
+	assert repaired.append(payload)!.seq == 2
+	repaired.close()!
+
+	mut reopened := open_file(path, cfg)!
+	defer {
+		reopened.destroy()
+	}
+	assert !reopened.recovery_report().had_corrupt_tail && reopened.last_seq() == 2
+	mut record := reopened.read_seq(2)!
+	defer {
+		record.destroy()
+	}
+	assert record.payload_view() == payload
+}
+
 fn test_file_backed_buffered_vs_sync_and_reopen() ! {
 	if !os.exists('.build') {
 		os.mkdir('.build') or { errors.destroy_error(err) }
@@ -1583,13 +1671,16 @@ fn test_journal_fsync_full_compaction_through_symlinked_directory() ! {
 		dir := '.build/test_journal_fsync_full_${os.getpid()}'
 		link := '${dir}/linked'
 		path := '${link}/events'
+		staged := '${path}.tmp'
 		mkdir_no_leak(dir)!
 		defer {
+			unlink_if_any(staged)
 			unlink_if_any(path)
 			unlink_if_any(link)
 			os.rmdir(dir) or { errors.destroy_error(err) }
 			unsafe {
 				path.free()
+				staged.free()
 				link.free()
 				dir.free()
 			}
@@ -1615,6 +1706,22 @@ fn test_journal_fsync_full_compaction_through_symlinked_directory() ! {
 			mut snap := j.snapshot(payload)!
 			snap.destroy()
 			_ = j.append(payload)!
+			before := os.read_bytes(path)!
+			defer {
+				unsafe { before.free() }
+			}
+			faults := [pages.FaultKind.io_write_error, .io_sync_error]!
+			for kind in faults {
+				j.set_fault(pages.FaultSpec{ kind: kind, lifetime: .one_shot, after_ops: 1 })!
+				if _ := j.compact_before(2) {
+					assert false
+				} else {
+					assert_err(err, err_io_failed, .unavailable)
+				}
+				assert !os.exists(staged)
+				assert_file_bytes(path, before)!
+				assert j.first_seq() == 1 && j.last_seq() == 2
+			}
 			_ = j.compact_before(2)!
 			j.close()!
 		}

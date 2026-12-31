@@ -121,7 +121,7 @@ physical checkpoint writes.
      **fenced (`fenced = true`)**, aborts the in-memory `prep` without exposing
      unverified visibility, and returns `err_io_failed` (subsequent operations
      fail closed with `err_fenced` until crash recovery reopen resolves the
-     uncertain commit!).
+     uncertain commit; an existing recovery pin can still be released).
    - Step 4: Non-failing `mvcc.publish_prepared` publishes visibility and
      returns `commit_ts`.
 

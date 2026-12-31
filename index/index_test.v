@@ -688,6 +688,105 @@ fn test_manifest_fsync_full_publish_through_symlinked_directory() ! {
 	}
 }
 
+fn test_manifest_failed_replace_cleans_staged_file() ! {
+	path := '.build/test_manifest_failed_replace'
+	idx_ensure_dir(path)!
+	defer {
+		os.rmdir(path) or { panic(err) }
+	}
+	raw := bytes_of('staged')
+	defer {
+		unsafe { raw.free() }
+	}
+	mut outcome := AtomicReplaceState{}
+	if _ := write_and_replace_manifest(path, raw, .fsync_full, mut outcome) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_io_failed
+		errors.destroy_error(err)
+	}
+	assert !outcome.post_rename
+	assert_file_absent('.build/test_manifest_failed_replace.tmp')
+}
+
+fn test_lsm_fsync_reopen_sweeps_orphans_only_after_validating_live_tables() ! {
+	parent := '.build/test_lsm_full_recovery'
+	dir := '.build/test_lsm_full_recovery/nested'
+	live := '.build/test_lsm_full_recovery/nested/sst_1.lsst'
+	orphan := '.build/test_lsm_full_recovery/nested/sst_2.lsst'
+	staged := '.build/test_lsm_full_recovery/nested/MANIFEST.tmp'
+	lookalikes := [
+		'.build/test_lsm_full_recovery/nested/sst_x.lsst',
+		'.build/test_lsm_full_recovery/nested/sst_2.lsst.bak',
+		'.build/test_lsm_full_recovery/nested/sst_18446744073709551616.lsst',
+	]!
+	defer {
+		for path in lookalikes {
+			idx_remove_file(path)
+		}
+		idx_remove_file(live)
+		idx_remove_file(orphan)
+		idx_remove_file(staged)
+		idx_remove_file('.build/test_lsm_full_recovery/nested/MANIFEST')
+		idx_remove_file('.build/test_lsm_full_recovery/nested/lsm.lock')
+		os.rmdir(dir) or { errors.destroy_error(err) }
+		os.rmdir(parent) or { errors.destroy_error(err) }
+	}
+	cfg := LsmConfig{ ...make_dir_lsm_cfg(8, 4096, 2), durability: .fsync_full }
+	key := bytes_of('key')
+	val := bytes_of('value')
+	defer {
+		unsafe {
+			key.free()
+			val.free()
+		}
+	}
+	{
+		mut tree := open_lsm_dir(dir, cfg)!
+		defer {
+			tree.destroy()
+		}
+		tree.put(key, val)!
+		assert tree.flush_memtable()! == 1
+		tree.close()!
+	}
+	raw := idx_read_entire_file(live)!
+	defer {
+		unsafe { raw.free() }
+	}
+	idx_write_new_file_sync(orphan, raw, .fsync_full)!
+	idx_write_new_file_sync(staged, val, .fsync_full)!
+	for path in lookalikes {
+		idx_write_new_file_sync(path, val, .fsync_full)!
+	}
+	idx_write_file_sync(live, raw[..raw.len - 1], .fsync_full)!
+	if mut rejected := open_lsm_dir(dir, cfg) {
+		rejected.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_index
+		errors.destroy_error(err)
+	}
+	assert os.exists(orphan) && os.exists(staged)
+
+	idx_write_file_sync(live, raw, .fsync_full)!
+	mut reopened := open_lsm_dir(dir, cfg)!
+	defer {
+		reopened.destroy()
+	}
+	assert_file_absent(orphan)
+	assert_file_absent(staged)
+	for path in lookalikes {
+		assert os.exists(path)
+	}
+	mut result := reopened.get(key)!
+	defer {
+		result.destroy()
+	}
+	assert result.is_found() && result.value_view() == val
+	assert os.exists(live)
+}
+
 fn test_lsm_tombstones_snapshots_budget_and_dir_reopen() ! {
 	// In-memory LSM with snapshots, tombstones, and budget
 	mut lsm := open_lsm_memory(make_lsm_cfg(8, 4096, 2))!

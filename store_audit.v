@@ -46,7 +46,7 @@ pub fn (mut s Store) pin_recovery_epoch(ts u64) !RecoveryPin {
 	}
 }
 
-// unpin_recovery_epoch releases a live pin exactly once.
+// unpin_recovery_epoch releases a live pin exactly once, even if the Store is fenced.
 pub fn (mut s Store) unpin_recovery_epoch(pin RecoveryPin) ! {
 	if !s.initialized || s.state == unsafe { nil } {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'store is uninitialized')
@@ -56,7 +56,9 @@ pub fn (mut s Store) unpin_recovery_epoch(pin RecoveryPin) ! {
 	defer {
 		st.mtx.unlock()
 	}
-	st.check_recovery_ready()!
+	if st.closed {
+		return errors.new_literal(err_closed, .closed, 'store is closed')
+	}
 	st.mvcc_store.unpin_recovery_epoch(pin.token) or { return map_mvcc_err(err) }
 }
 
