@@ -141,7 +141,14 @@ $if !windows {
 		defer {
 			unsafe { cpath.free() }
 		}
-		fd := C.open(&char(cpath.data), C.O_RDWR | C.O_CREAT | C.O_CLOEXEC, 0o644)
+		flags := C.O_RDWR | C.O_CLOEXEC | C.O_NOFOLLOW
+		mut fd := C.open(&char(cpath.data), flags, 0)
+		if fd < 0 && C.errno == C.ENOENT {
+			fd = C.open(&char(cpath.data), flags | C.O_CREAT | C.O_EXCL, 0o644)
+			if fd < 0 && C.errno == C.EEXIST {
+				fd = C.open(&char(cpath.data), flags, 0)
+			}
+		}
 		if fd < 0 {
 			return errors.new_literal(err_io_failed, .unavailable, 'failed to open store lock file')
 		}
@@ -171,7 +178,7 @@ $if !windows {
 	}
 
 	fn os_random_u64_nix() ?u64 {
-		fd := C.open(c'/dev/urandom', C.O_RDONLY | C.O_CLOEXEC, 0)
+		fd := C.open(c'/dev/urandom', C.O_RDONLY | C.O_CLOEXEC | C.O_NOFOLLOW, 0)
 		if fd < 0 {
 			return none
 		}
