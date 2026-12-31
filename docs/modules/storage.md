@@ -110,7 +110,7 @@ transaction. The caller destroys the returned diff.
 ## 3. Public API Surface
 
 ```v
-pub const version = '0.2.2'
+pub const version = '0.3.0'
 pub const store_superblock_magic = [u8(`S`), `T`, `S`, `B`]!
 pub const store_format_version = u16(1)
 
