@@ -93,6 +93,21 @@ fn checksum_policy_to_byte(p codec.ChecksumPolicy) !u8 {
 	}
 }
 
+fn write_superblock_fields(mut w codec.Writer, sb StoreSuperblock, cmode u8) ! {
+	for b in store_superblock_magic {
+		w.write_u8(b)!
+	}
+	w.write_u16_le(store_format_version)!
+	w.write_u8(cmode)!
+	w.write_u8(0)!
+	w.write_u64_le(sb.store_id)!
+	w.write_u32_le(sb.page_size)!
+	w.write_u64_le(sb.btree_meta_page_id)!
+	w.write_u64_le(sb.checkpoint_lsn)!
+	w.write_u64_le(sb.last_commit_ts)!
+	w.write_u64_le(sb.sb_generation)!
+}
+
 fn encode_superblock(sb StoreSuperblock, checksum codec.ChecksumPolicy) ![]u8 {
 	cmode := checksum_policy_to_byte(checksum)!
 	mut buf := []u8{len: store_superblock_bytes, cap: store_superblock_bytes}
@@ -106,59 +121,15 @@ fn encode_superblock(sb StoreSuperblock, checksum codec.ChecksumPolicy) ![]u8 {
 		errors.destroy_error(err)
 		return errors.new_literal(err_corrupt, .corrupt, 'failed to initialize superblock writer')
 	}
-	w.write_u8(store_superblock_magic[0]) or {
+	write_superblock_fields(mut w, sb, cmode) or {
 		errors.destroy_error(err)
 		return errors.new_literal(err_corrupt, .corrupt, 'superblock encode failed')
 	}
-	w.write_u8(store_superblock_magic[1]) or {
-		errors.destroy_error(err)
-		return errors.new_literal(err_corrupt, .corrupt, 'superblock encode failed')
+	crc := if checksum == .crc32c {
+		pages.crc32c(buf[..store_superblock_bytes - 4])
+	} else {
+		u32(0)
 	}
-	w.write_u8(store_superblock_magic[2]) or {
-		errors.destroy_error(err)
-		return errors.new_literal(err_corrupt, .corrupt, 'superblock encode failed')
-	}
-	w.write_u8(store_superblock_magic[3]) or {
-		errors.destroy_error(err)
-		return errors.new_literal(err_corrupt, .corrupt, 'superblock encode failed')
-	}
-	w.write_u16_le(store_format_version) or {
-		errors.destroy_error(err)
-		return errors.new_literal(err_corrupt, .corrupt, 'superblock encode failed')
-	}
-	w.write_u8(cmode) or {
-		errors.destroy_error(err)
-		return errors.new_literal(err_corrupt, .corrupt, 'superblock encode failed')
-	}
-	w.write_u8(u8(0)) or {
-		errors.destroy_error(err)
-		return errors.new_literal(err_corrupt, .corrupt, 'superblock encode failed')
-	}
-	w.write_u64_le(sb.store_id) or {
-		errors.destroy_error(err)
-		return errors.new_literal(err_corrupt, .corrupt, 'superblock encode failed')
-	}
-	w.write_u32_le(sb.page_size) or {
-		errors.destroy_error(err)
-		return errors.new_literal(err_corrupt, .corrupt, 'superblock encode failed')
-	}
-	w.write_u64_le(sb.btree_meta_page_id) or {
-		errors.destroy_error(err)
-		return errors.new_literal(err_corrupt, .corrupt, 'superblock encode failed')
-	}
-	w.write_u64_le(sb.checkpoint_lsn) or {
-		errors.destroy_error(err)
-		return errors.new_literal(err_corrupt, .corrupt, 'superblock encode failed')
-	}
-	w.write_u64_le(sb.last_commit_ts) or {
-		errors.destroy_error(err)
-		return errors.new_literal(err_corrupt, .corrupt, 'superblock encode failed')
-	}
-	w.write_u64_le(sb.sb_generation) or {
-		errors.destroy_error(err)
-		return errors.new_literal(err_corrupt, .corrupt, 'superblock encode failed')
-	}
-	crc := if checksum == .crc32c { pages.crc32c(buf[0..52]) } else { u32(0) }
 	w.write_u32_le(crc) or {
 		errors.destroy_error(err)
 		return errors.new_literal(err_corrupt, .corrupt, 'superblock encode failed')
@@ -264,6 +235,35 @@ fn decode_superblock(buf []u8, expected_page_size int, expected_checksum codec.C
 	}
 }
 
+fn write_kvtx(mut w codec.Writer, commit_ts u64, unique_cnt u32, ops []TxOp) ! {
+	for b in kvtx_magic {
+		w.write_u8(b)!
+	}
+	w.write_u64_le(commit_ts)!
+	w.write_u32_le(unique_cnt)!
+	for i in 0 .. ops.len {
+		mut shadowed := false
+		for j := i + 1; j < ops.len; j++ {
+			if pages.equal_bytes(ops[i].key, ops[j].key) {
+				shadowed = true
+				break
+			}
+		}
+		if shadowed {
+			continue
+		}
+		op_code := if ops[i].is_delete { u8(2) } else { u8(1) }
+		val_len := if ops[i].is_delete { u32(0) } else { u32(ops[i].val.len) }
+		w.write_u8(op_code)!
+		w.write_u32_le(u32(ops[i].key.len))!
+		w.write_u32_le(val_len)!
+		w.write_bytes(ops[i].key)!
+		if !ops[i].is_delete {
+			w.write_bytes(ops[i].val)!
+		}
+	}
+}
+
 fn encode_kvtx_payload(commit_ts u64, ops []TxOp) ![]u8 {
 	mut total := u64(kvtx_header_bytes)
 	mut unique_cnt := u32(0)
@@ -296,69 +296,9 @@ fn encode_kvtx_payload(commit_ts u64, ops []TxOp) ![]u8 {
 		errors.destroy_error(err)
 		return errors.new_literal(err_corrupt, .corrupt, 'failed to init kvtx writer')
 	}
-	w.write_u8(kvtx_magic[0]) or {
+	write_kvtx(mut w, commit_ts, unique_cnt, ops) or {
 		errors.destroy_error(err)
 		return errors.new_literal(err_corrupt, .corrupt, 'kvtx encode failed')
-	}
-	w.write_u8(kvtx_magic[1]) or {
-		errors.destroy_error(err)
-		return errors.new_literal(err_corrupt, .corrupt, 'kvtx encode failed')
-	}
-	w.write_u8(kvtx_magic[2]) or {
-		errors.destroy_error(err)
-		return errors.new_literal(err_corrupt, .corrupt, 'kvtx encode failed')
-	}
-	w.write_u8(kvtx_magic[3]) or {
-		errors.destroy_error(err)
-		return errors.new_literal(err_corrupt, .corrupt, 'kvtx encode failed')
-	}
-	w.write_u64_le(commit_ts) or {
-		errors.destroy_error(err)
-		return errors.new_literal(err_corrupt, .corrupt, 'kvtx encode failed')
-	}
-	w.write_u32_le(unique_cnt) or {
-		errors.destroy_error(err)
-		return errors.new_literal(err_corrupt, .corrupt, 'kvtx encode failed')
-	}
-	for i in 0 .. ops.len {
-		mut shadowed := false
-		for j := i + 1; j < ops.len; j++ {
-			if pages.equal_bytes(ops[i].key, ops[j].key) {
-				shadowed = true
-				break
-			}
-		}
-		if shadowed {
-			continue
-		}
-		op_code := if ops[i].is_delete { u8(2) } else { u8(1) }
-		val_len := if ops[i].is_delete { u32(0) } else { u32(ops[i].val.len) }
-		w.write_u8(op_code) or {
-			errors.destroy_error(err)
-			return errors.new_literal(err_corrupt, .corrupt, 'kvtx encode failed')
-		}
-		w.write_u32_le(u32(ops[i].key.len)) or {
-			errors.destroy_error(err)
-			return errors.new_literal(err_corrupt, .corrupt, 'kvtx encode failed')
-		}
-		w.write_u32_le(val_len) or {
-			errors.destroy_error(err)
-			return errors.new_literal(err_corrupt, .corrupt, 'kvtx encode failed')
-		}
-		for b in ops[i].key {
-			w.write_u8(b) or {
-				errors.destroy_error(err)
-				return errors.new_literal(err_corrupt, .corrupt, 'kvtx encode failed')
-			}
-		}
-		if !ops[i].is_delete {
-			for b in ops[i].val {
-				w.write_u8(b) or {
-					errors.destroy_error(err)
-					return errors.new_literal(err_corrupt, .corrupt, 'kvtx encode failed')
-				}
-			}
-		}
 	}
 	ok = true
 	return buf
@@ -412,9 +352,8 @@ fn decode_kvtx_payload(buf []u8) !(u64, []TxOp) {
 			free_tx_ops(mut ops)
 		}
 	}
-	mut pos := kvtx_header_bytes
 	for _ in 0 .. int(op_count) {
-		if pos + kvtx_op_header_bytes > buf.len {
+		if r.remaining() < kvtx_op_header_bytes {
 			return errors.new_literal(err_corrupt, .corrupt, 'kvtx truncated op header')
 		}
 		op_code := r.read_u8() or {
@@ -432,44 +371,27 @@ fn decode_kvtx_payload(buf []u8) !(u64, []TxOp) {
 			errors.destroy_error(err)
 			return errors.new_literal(err_corrupt, .corrupt, 'corrupt kvtx val_len')
 		}
-		pos += kvtx_op_header_bytes
 		if klen == 0 || (op_code == 2 && vlen != 0) {
 			return errors.new_literal(err_corrupt, .corrupt, 'invalid kvtx key/value lengths')
 		}
-		if u64(pos) + u64(klen) + u64(vlen) > u64(buf.len) {
+		remaining := u64(r.remaining())
+		if u64(klen) > remaining || u64(vlen) > remaining - u64(klen) {
 			return errors.new_literal(err_corrupt, .corrupt, 'kvtx op exceeds payload length')
 		}
-		mut key := []u8{len: int(klen), cap: int(klen)}
-		for j in 0 .. int(klen) {
-			key[j] = r.read_u8() or {
-				unsafe { key.free() }
-				errors.destroy_error(err)
-				return errors.new_literal(err_corrupt, .corrupt, 'corrupt kvtx key bytes')
-			}
-		}
-		pos += int(klen)
-		mut val := []u8{}
-		if vlen > 0 {
-			val = []u8{len: int(vlen), cap: int(vlen)}
-			for j in 0 .. int(vlen) {
-				val[j] = r.read_u8() or {
-					unsafe {
-						key.free()
-						val.free()
-					}
-					errors.destroy_error(err)
-					return errors.new_literal(err_corrupt, .corrupt, 'corrupt kvtx val bytes')
-				}
-			}
-			pos += int(vlen)
+		start := r.position()
+		key_end := start + int(klen)
+		end := key_end + int(vlen)
+		r.skip(end - start) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_corrupt, .corrupt, 'corrupt kvtx op bytes')
 		}
 		ops << TxOp{
 			is_delete: op_code == 2
-			key:       key
-			val:       val
+			key:       clone_bytes(buf[start..key_end])
+			val:       clone_bytes(buf[key_end..end])
 		}
 	}
-	if pos != buf.len {
+	if r.remaining() != 0 {
 		return errors.new_literal(err_corrupt, .corrupt, 'kvtx trailing bytes')
 	}
 	ok = true

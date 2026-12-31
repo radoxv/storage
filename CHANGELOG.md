@@ -4,6 +4,12 @@ User-visible changes, newest release first.
 
 ## [Unreleased]
 
+- Allow an open, fenced Store to release existing recovery epoch pins without
+  allowing new pins or historical reads.
+- Expand corruption and recovery tests for Store codecs, journal tail
+  truncation, and index publication; release temporary parent paths when
+  creating nested index directories under `-gc none`.
+
 ## 0.3.0
 
 - **CI:** `make restart-check` verifies committed KV recovery and WAL undo of an uncommitted page across real process kills and reopens.

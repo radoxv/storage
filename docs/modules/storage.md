@@ -60,8 +60,9 @@
 ### Recovery epochs and transaction audit
 
 `Store.pin_recovery_epoch(ts) !RecoveryPin` pins a retained commit epoch;
-`Store.unpin_recovery_epoch(pin) !` releases that token once. Recovery pins
-are bounded independently by `StoreConfig.max_active_snapshots`. Multiple
+`Store.unpin_recovery_epoch(pin) !` releases that token once, even if the open
+Store is fenced. Recovery pins are bounded independently by
+`StoreConfig.max_active_snapshots`. Multiple
 tokens for the same timestamp share one index. Vacuum preserves the visible
 pre-image at the oldest pinned epoch and every version and tombstone at or
 above it. Pins are scoped to one open instance and do not survive restart.

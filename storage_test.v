@@ -560,7 +560,9 @@ fn test_disk_full_preflight_and_post_commit_sync_fencing() ! {
 			tx_seed.destroy()
 		}
 		tx_seed.put(k0, seed)!
-		_ = tx_seed.commit()!
+		seed_ts := tx_seed.commit()!
+		pin := fst.pin_recovery_epoch(seed_ts)!
+		pin_at_close := fst.pin_recovery_epoch(seed_ts)!
 
 		fst.set_wal_fault(pages.FaultSpec{
 			kind:      .io_sync_error
@@ -583,6 +585,19 @@ fn test_disk_full_preflight_and_post_commit_sync_fencing() ! {
 			errors.destroy_error(err)
 		}
 		assert fst.stats().fenced
+		if _ := fst.pin_recovery_epoch(seed_ts) {
+			assert false
+		} else {
+			assert errors.code_of(err) == err_fenced
+			errors.destroy_error(err)
+		}
+		fst.unpin_recovery_epoch(pin)!
+		if _ := fst.unpin_recovery_epoch(pin) {
+			assert false
+		} else {
+			assert errors.code_of(err) == err_invalid_recovery_pin
+			errors.destroy_error(err)
+		}
 
 		// Subsequent begin fails closed with err_fenced
 		if mut tx4 := fst.begin(&ctx, TxOptions{
@@ -597,6 +612,12 @@ fn test_disk_full_preflight_and_post_commit_sync_fencing() ! {
 			errors.destroy_error(err)
 		}
 		fst.close()!
+		if _ := fst.unpin_recovery_epoch(pin_at_close) {
+			assert false
+		} else {
+			assert errors.code_of(err) == err_closed
+			errors.destroy_error(err)
+		}
 	}
 
 	// Reopening after sync-fault fencing succeeds cleanly and recovers k0 and k1 (COMMIT was written pre-sync)

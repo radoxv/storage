@@ -222,6 +222,9 @@ $if !windows {
 		}
 		if idx > 0 {
 			parent := path[..idx]
+			defer {
+				unsafe { parent.free() }
+			}
 			ensure_dir_nix(parent)!
 			if C.mkdir(&char(cpath.data), 0o755) == 0 || C.errno == C.EEXIST {
 				return
