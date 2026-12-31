@@ -4,6 +4,8 @@ User-visible changes, newest release first.
 
 ## [Unreleased]
 
+## 0.3.1
+
 - Allow an open, fenced Store to release existing recovery epoch pins without
   allowing new pins or historical reads.
 - Expand corruption and recovery tests for Store codecs, journal tail
