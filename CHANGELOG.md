@@ -4,6 +4,8 @@ User-visible changes, newest release first.
 
 ## [Unreleased]
 
+- **CI:** `make restart-check` verifies committed KV recovery and WAL undo of an uncommitted page across real process kills and reopens.
+
 ## 0.2.3
 
 - **POSIX durability:** allow `.fsync_full` through symlinked data directories while still rejecting symlinks at the final component of storage file and lock paths.

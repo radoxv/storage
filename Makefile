@@ -18,7 +18,7 @@ VMODULES_PATH := $(shell dirname '$(CURDIR)'):$(HOME)/.vmodules
 VMOD_ROOT := $(CURDIR)/.build/vmodules
 VMODULES_PATH := $(VMOD_ROOT):$(VMODULES_PATH)
 
-.PHONY: vmod-shim test fmt vet lsan tsan lint check-imports check-docs ext-probe drift-check drift-gate bridge-provenance check package clean
+.PHONY: vmod-shim test fmt vet lsan tsan lint check-imports check-docs ext-probe restart-check drift-check drift-gate bridge-provenance check package clean
 
 vmod-shim:
 	@mkdir -p '$(VMOD_ROOT)'
@@ -101,6 +101,9 @@ check-imports:
 
 check-docs: vmod-shim
 	V='$(V)' VMODULES='$(VMODULES_PATH)' python3 tools/check_docs.py --check-snippets
+
+restart-check: vmod-shim
+	V='$(V)' VMODULES='$(VMODULES_PATH)' python3 tools/restart_check/driver.py
 
 drift-check:
 	@test -n '$(DRIFT)' || { echo 'drift not found in PATH' >&2; exit 2; }
