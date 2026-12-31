@@ -98,6 +98,7 @@ ID/generation tokens (`PageId`, `FrameHandle`, `Lsn`, `CommitTicket`,
    oldest recovery epoch onward. The epoch index borrows immutable version
    bytes under the MVCC lock; it is dropped on the last unpin. Historical
    lookup results own their copies and are independent of later vacuum.
+   Versions retained by a `RecoveryPin` count against `max_versions_per_key`, so size that limit for your longest audit pin.
 
 WAL and journal inspection pins are value tokens, not locks: they prevent
 record loss through the issuing handle. A frozen image is owned by the caller
