@@ -217,9 +217,10 @@ struct RawSwalHeader {
 
 struct GlobalWalCounters {
 mut:
-	wal_id      u64 = 1
-	instance_id u64 = 1
-	group_id    u64 = 1
+	wal_id        u64 = 1
+	instance_id   u64 = 1
+	group_id      u64 = 1
+	inspection_id u64 = 1
 }
 
 const wal_counters = GlobalWalCounters{}
@@ -519,6 +520,8 @@ mut:
 	last_lsn_val             u64
 	next_lsn_val             u64
 	durable_lsn_val          u64
+	inspection_floor         u64
+	inspection_id            u64
 	records                  []WalMemRecord
 	txs                      map[u64]WalTxState
 	page_locks               map[u64]u64
@@ -1570,6 +1573,9 @@ pub fn (mut w Wal) checkpoint(ctx &bctx.Context, mut pager pages.Pager, retain_f
 	}
 	if retain_from_lsn.raw() > w.durable_lsn_val {
 		return errors.new_literal(err_checkpoint_unsafe, .conflict, 'retain_from_lsn exceeds durable_lsn')
+	}
+	if w.inspection_floor > 0 && retain_from_lsn.raw() > w.inspection_floor {
+		return errors.new_literal(err_inspection_pinned, .conflict, 'checkpoint would drop pinned wal records')
 	}
 	min_act := w.min_active_lsn()
 	if min_act > 0 && retain_from_lsn.raw() > min_act {

@@ -34,6 +34,16 @@
    `restore_committed` support bounded ascending enumeration and recovery
    rehydration for `storage.Store`.
 
+### Historical epoch index
+
+`pin_recovery_epoch(ts)` registers a retained timestamp and indexes that epoch
+once per distinct timestamp. `get_at_epoch(key, ts)` uses the existing key hash
+index and direct slot lookup when pinned; otherwise it binary-searches the
+version chain. Results own their bytes. Vacuum preserves the anchor and all
+versions and tombstones from the oldest recovery pin onward. A restore that
+would rewrite a pinned epoch is rejected. `unpin_recovery_epoch(pin)` must
+release each registration exactly once.
+
 ## 2. Error Codes (`40500..40599`)
 
 | Constant | Code | `base.errors.Code` | Condition |

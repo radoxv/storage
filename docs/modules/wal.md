@@ -76,6 +76,21 @@
 | `72` | `before_len + after_len` | `images` | `before_image` followed by `after_image` |
 | `72 + before_len + after_len` | 4 | `payload_crc32c` | CRC32C over `[0 .. 72 + before_len + after_len)` |
 
+### Inspection pins and raw images
+
+`pin_inspection_lsn() !InspectionPin` registers the first retained LSN (or the
+next LSN on an empty WAL). `checkpoint` fails before syncing the pager or
+appending a checkpoint record if the requested floor would drop a pinned
+record (`err_inspection_pinned`, `40315`). A checkpoint that retains all
+pinned LSNs is allowed. Only one pin is active per open WAL; stale and foreign
+tokens fail with `err_invalid_inspection_pin` (`40316`).
+
+`freeze_snapshot_into(mut dst) !FrozenWalSnapshot` copies the valid raw image
+into the caller's buffer and reports byte length, last LSN, and CRC32C over
+that prefix. It neither syncs nor performs recovery; the digest verifies the
+copy, not the authenticity of the source. It leaves the buffer unchanged on
+error. Serialize inspection with mutations as for all other `Wal` operations.
+
 ## 3. Error Codes (`40300..40399`)
 
 | Constant | Code | `base.errors.Code` | Condition |

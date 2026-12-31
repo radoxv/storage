@@ -3,12 +3,12 @@
 DRIFT schema `0.3` is the sole authoritative source for approved behavioural
 contracts (pins in `tools/drift/cli-version` and `tools/drift/revision`).
 `README.md` and `docs/modules/*.md` explain the API; they never override
-approved contracts. `.drift/config.toml` and all 6 contracts are owner-approved
-and verified via `make drift-gate`.
+approved contracts. Approval status is recorded in each contract; verify the
+current contract set and proof via `make drift-gate`.
 
-## Contract Plan (6 Modules / 66 Cases)
+## Contract Plan (7 Contracts / 72 Cases)
 
-All 6 contracts use the typed `storage-api@1` profile
+All contracts use the typed `storage-api@1` profile
 (`.drift/profiles/storage-api@1.toml`), where:
 - Every case has explicit `when.*` inputs and its exact scenario and slot
   mapping documented in the registry below (DRIFT 0.3 canonical TOML forbids
@@ -23,11 +23,12 @@ All 6 contracts use the typed `storage-api@1` profile
 | Contract file | Module | Code binding | Cases |
 |---|---|---|---:|
 | `.drift/contracts/storage-core.toml` | `storage` | `*.v` | 10 |
-| `.drift/contracts/storage-journal.toml` | `storage.journal` | `journal/*.v` | 12 |
+| `.drift/contracts/storage-journal.toml` | `storage.journal` | `journal/*.v` | 14 |
 | `.drift/contracts/storage-pages.toml` | `storage.pages` | `pages/*.v` | 11 |
 | `.drift/contracts/storage-wal.toml` | `storage.wal` | `wal/*.v` | 10 |
 | `.drift/contracts/storage-index.toml` | `storage.index` | `index/*.v` | 13 |
 | `.drift/contracts/storage-mvcc.toml` | `storage.mvcc` | `mvcc/*.v` | 10 |
+| `.drift/contracts/storage-recovery-audit.toml` | Recovery and audit across `storage`, `storage.mvcc`, `storage.pages`, `storage.wal`, and `storage.journal` | Feature files and scoped symbols | 4 |
 
 ## Case Definitions
 

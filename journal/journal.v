@@ -40,8 +40,9 @@ pub const err_conflict = 40114
 
 struct JournalIdCounter {
 mut:
-	mtx  sync.Mutex
-	next u64 = 1
+	mtx             sync.Mutex
+	next            u64 = 1
+	next_inspection u64 = 1
 }
 
 const journal_id_counter = JournalIdCounter{}
@@ -692,6 +693,7 @@ mut:
 	last_rec_offset u64
 	synced_seq_val  u64
 	generation      u64
+	inspection_id   u64
 	latest_snap     Snapshot
 	has_snapshot    bool
 	has_fault       bool
@@ -1825,6 +1827,9 @@ pub fn (mut j Journal) compact_before(seq_floor u64) !u64 {
 	j.check_writable()!
 	if seq_floor == 0 || seq_floor > j.report.next_seq {
 		return errors.new_literal(err_out_of_bounds, .invalid_input, 'seq_floor out of bounds')
+	}
+	if j.inspection_id != 0 {
+		return errors.new_literal(err_inspection_pinned, .conflict, 'compaction would rewrite pinned journal frames')
 	}
 	if !j.has_snapshot || !j.latest_snap.initialized || j.latest_snap.seq_val < seq_floor - 1 {
 		return errors.new_literal(err_snapshot_misaligned, .conflict, 'cannot compact past latest persisted snapshot')

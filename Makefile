@@ -17,8 +17,10 @@ FMT_TARGETS := $(wildcard *.v) $(MODULE_DIRS) examples
 VMODULES_PATH := $(shell dirname '$(CURDIR)'):$(HOME)/.vmodules
 VMOD_ROOT := $(CURDIR)/.build/vmodules
 VMODULES_PATH := $(VMOD_ROOT):$(VMODULES_PATH)
+# Runtime V sources are instrumented on Linux; the baseline minimum was 54.55%.
+COVERAGE_FILES := $(filter-out %_test.v,$(wildcard *.v $(addsuffix /*.v,$(MODULE_DIRS))))
 
-.PHONY: vmod-shim test fmt vet lsan tsan lint check-imports check-docs ext-probe restart-check drift-check drift-gate bridge-provenance check package clean
+.PHONY: vmod-shim test coverage fmt vet lsan tsan lint check-imports check-docs ext-probe restart-check drift-check drift-gate bridge-provenance check package clean
 
 vmod-shim:
 	@mkdir -p '$(VMOD_ROOT)'
@@ -26,6 +28,17 @@ vmod-shim:
 
 test: vmod-shim
 	V='$(V)' VMODULES='$(VMODULES_PATH)' python3 tools/test.py
+
+coverage: vmod-shim
+	rm -rf -- .build/cover
+	mkdir -p .build/cover
+	@tests=$$(python3 tools/test.py --list); \
+	mapfile -t test_files <<< "$$tests"; \
+	VMODULES='$(VMODULES_PATH)' '$(V)' -coverage .build/cover test "$${test_files[@]}"
+	'$(V)' cover --json .build/cover/report.json .build/cover
+	@expected=(); for file in $(COVERAGE_FILES); do \
+		path=$$(realpath -e -- "$$file"); expected+=(--expect "$$path"); \
+	done; python3 tools/check_v_coverage.py .build/cover/report.json --fail-under 54 "$${expected[@]}"
 
 fmt:
 	'$(V)' fmt -verify $(FMT_TARGETS)

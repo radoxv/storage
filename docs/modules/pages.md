@@ -187,6 +187,21 @@ pub fn (bp &BufferPool) stats() BufferPoolStats
 pub fn (mut bp BufferPool) destroy()
 ```
 
+### Page bitmaps and diffs
+
+`new_page_bitmap(max_pages)` creates a bounded bitset of 1-based `PageId`s.
+`set(id)` marks presence and `mark_dirty(id)` records a write to a present page.
+`bit_count()` counts present pages, `is_set(id)` tests membership, and
+`touched_page_ids_into(mut dst)` writes ascending `u32` IDs or rejects a short
+destination without modifying it.
+
+`diff_page_bitmaps(&before, &after)` requires matching bounds. The allocated
+and freed sets are presence differences; the dirtied set contains retained
+pages explicitly marked dirty in `after`. Mere presence in both bitmaps does
+not imply a write, and a newly allocated dirty page appears only in
+`allocated`. Destroy each owning bitmap and diff once; repeated `destroy()`
+on the same variable is safe.
+
 ## 5. Ownership, Concurrency & Durability
 
 - `Page`, `Pager`, `FreePageMap`, and `BufferPool` are single-owner heap/OS

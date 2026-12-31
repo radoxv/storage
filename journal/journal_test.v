@@ -31,6 +31,70 @@ fn bytes_from_str(s string) []u8 {
 	return out
 }
 
+fn test_inspection_file_image_is_detached_and_tokens_are_instance_scoped() ! {
+	path := '.build/test_journal_inspection_${os.getpid()}.jrnl'
+	defer {
+		os.rm(path) or { errors.destroy_error(err) }
+		unsafe { path.free() }
+	}
+	cfg := JournalConfig{
+		durability:       .buffered_write
+		checksum:         .crc32c
+		recovery:         .strict_fail
+		max_record_bytes: 1024
+		max_total_bytes:  65536
+	}
+	mut log := open_file(path, cfg)!
+	defer { log.destroy() }
+	event := [u8(`x`)]
+	defer {
+		unsafe { event.free() }
+	}
+	log.append(event)!
+	pin := log.pin_inspection()!
+	if _ := log.pin_inspection() {
+		assert false
+	} else {
+		assert_err(err, err_inspection_pinned, .conflict)
+	}
+	mut bytes := []u8{len: int(log.size_bytes()) + 1, init: 0xee}
+	defer {
+		unsafe { bytes.free() }
+	}
+	mut short := unsafe { bytes[..1] }
+	if _ := log.freeze_snapshot_into(mut short) {
+		assert false
+	} else {
+		assert_err(err, err_buffer_too_small, .invalid_input)
+	}
+	assert bytes[0] == 0xee
+	image := log.freeze_snapshot_into(mut bytes)!
+	assert log.synced_seq() == 0
+	assert image.byte_len + 1 == bytes.len
+	assert bytes[image.byte_len] == 0xee
+	log.append(event)!
+	assert image.last_seq == 1
+	assert image.crc32c == pages.crc32c(bytes[..image.byte_len])
+	log.unpin_inspection(pin)!
+	pin_next := log.pin_inspection()!
+	log.close()!
+	mut reopened := open_file(path, cfg)!
+	defer { reopened.destroy() }
+	pin_reopened := reopened.pin_inspection()!
+	mut rejected := false
+	reopened.unpin_inspection(pin_next) or {
+		assert errors.code_of(err) == err_invalid_inspection_pin
+		errors.destroy_error(err)
+		rejected = true
+	}
+	assert rejected
+	reopened.unpin_inspection(pin_reopened)!
+	mut replay := open_memory_from_bytes(bytes[..image.byte_len], mem_cfg(.strict_fail, .crc32c,
+		1024, 65536))!
+	defer { replay.destroy() }
+	assert replay.last_seq() == image.last_seq
+}
+
 struct ExportSink {
 mut:
 	buf         []u8

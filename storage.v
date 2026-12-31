@@ -42,6 +42,9 @@ pub const err_invalid_key = 40015
 pub const err_invalid_horizon = 40016
 pub const err_fenced = 40017
 pub const err_buffer_too_small = 40018
+pub const err_invalid_recovery_pin = 40019
+
+const kvtx_wal_page_id = u32(1)
 
 struct StoreIdCounter {
 mut:
@@ -316,34 +319,35 @@ pub fn exclusive_bound(key []u8) index.RangeBound {
 @[heap]
 struct StoreState {
 mut:
-	mtx            &sync.Mutex = unsafe { nil }
-	ref_count      u64
-	store_id       u64
-	instance_id    u64
-	cfg            StoreConfig
-	is_mem         bool
-	dir_path       string
-	lock_path      string
-	pages_path     string
-	wal_path       string
-	lock_held      bool
-	lock_fd        i32     = -1
-	lock_win_h     voidptr = unsafe { nil }
-	pager          pages.Pager
-	wal_log        wal.Wal
-	mvcc_store     mvcc.MvccStore
-	btree_meta_id  pages.PageId
-	active_sb_slot u8  = 1
-	sb_generation  u64 = 1
-	checkpoint_lsn u64
-	last_commit_ts u64
-	committed_txs  u64
-	rolled_back    u64
-	conflicts      u64
-	next_tx_id     u64 = 1
-	next_sp_id     u64 = 1
-	fenced         bool
-	closed         bool
+	mtx                  &sync.Mutex = unsafe { nil }
+	ref_count            u64
+	store_id             u64
+	instance_id          u64
+	cfg                  StoreConfig
+	is_mem               bool
+	dir_path             string
+	lock_path            string
+	pages_path           string
+	wal_path             string
+	lock_held            bool
+	lock_fd              i32     = -1
+	lock_win_h           voidptr = unsafe { nil }
+	pager                pages.Pager
+	wal_log              wal.Wal
+	mvcc_store           mvcc.MvccStore
+	btree_meta_id        pages.PageId
+	active_sb_slot       u8  = 1
+	sb_generation        u64 = 1
+	checkpoint_lsn       u64
+	last_commit_ts       u64
+	recovery_baseline_ts u64
+	committed_txs        u64
+	rolled_back          u64
+	conflicts            u64
+	next_tx_id           u64 = 1
+	next_sp_id           u64 = 1
+	fenced               bool
+	closed               bool
 }
 
 fn (mut st StoreState) release_lock_unlocked() {
@@ -522,6 +526,9 @@ fn map_mvcc_err(err IError) IError {
 		mvcc.err_invalid_key { errors.new_literal(err_invalid_key, .invalid_input, 'invalid key') }
 		mvcc.err_invalid_horizon {
 			errors.new_literal(err_invalid_horizon, .invalid_input, 'invalid vacuum horizon')
+		}
+		mvcc.err_invalid_recovery_pin {
+			errors.new_literal(err_invalid_recovery_pin, .invalid_input, 'invalid recovery pin')
 		}
 		else { errors.new_literal(err_invalid_config, .invalid_input, 'mvcc operation failed') }
 	}
@@ -940,6 +947,11 @@ pub fn (mut tx Transaction) scan(start index.RangeBound, end index.RangeBound) !
 //    post-write sync failure fences the store with err_io_failed pending recovery).
 // 3. Atomically publish prepared MVCC visibility and return the monotonic commit timestamp (u64).
 pub fn (mut tx Transaction) commit() !u64 {
+	mut unused_diff := pages.PageBitmapDiff{}
+	return tx.commit_internal(false, mut unused_diff)
+}
+
+fn (mut tx Transaction) commit_internal(audit bool, mut diff pages.PageBitmapDiff) !u64 {
 	if !tx.initialized || tx.state == unsafe { nil } {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'transaction is uninitialized')
 	}
@@ -995,9 +1007,15 @@ pub fn (mut tx Transaction) commit() !u64 {
 			unsafe { kvtx.free() }
 		}
 	}
-	p1_id := pages.new_page_id(1) or {
+	p1_id := pages.new_page_id(u64(kvtx_wal_page_id)) or {
 		tx.active = false
 		return map_pager_err(err)
+	}
+	if audit {
+		diff.dirtied.set(p1_id) or {
+			tx.active = false
+			return map_pager_err(err)
+		}
 	}
 	if u64(kvtx.len) > st.cfg.max_wal_record_bytes {
 		tx.active = false
@@ -1539,6 +1557,7 @@ pub fn open_file(dir_path string, cfg StoreConfig) !Store {
 	st.sb_generation = sb.sb_generation
 	st.checkpoint_lsn = sb.checkpoint_lsn
 	st.last_commit_ts = st.mvcc_store.current_ts()
+	st.recovery_baseline_ts = st.last_commit_ts
 	ok = true
 	return new_store_handle(st)
 }
@@ -1679,20 +1698,21 @@ pub fn open_memory_from_images(pages_raw []u8, wal_raw []u8, cfg StoreConfig) !S
 	mut mtx := &sync.Mutex{}
 	mtx.init()
 	mut st := &StoreState{
-		mtx:            mtx
-		ref_count:      1
-		store_id:       sb.store_id
-		instance_id:    inst_id
-		cfg:            cfg
-		is_mem:         true
-		pager:          pager
-		wal_log:        wal_log
-		mvcc_store:     ms
-		btree_meta_id:  bt_meta_id
-		active_sb_slot: active_slot
-		sb_generation:  sb.sb_generation
-		checkpoint_lsn: sb.checkpoint_lsn
-		last_commit_ts: ms.current_ts()
+		mtx:                  mtx
+		ref_count:            1
+		store_id:             sb.store_id
+		instance_id:          inst_id
+		cfg:                  cfg
+		is_mem:               true
+		pager:                pager
+		wal_log:              wal_log
+		mvcc_store:           ms
+		btree_meta_id:        bt_meta_id
+		active_sb_slot:       active_slot
+		sb_generation:        sb.sb_generation
+		checkpoint_lsn:       sb.checkpoint_lsn
+		last_commit_ts:       ms.current_ts()
+		recovery_baseline_ts: ms.current_ts()
 	}
 	pager_owned = false
 	wal_owned = false

@@ -149,7 +149,7 @@ with `make lsan`).
 
 Pins live in [`.v-version`](.v-version), [`tools/v-commit`](tools/v-commit),
 [`vlint.toml`](vlint.toml), [`tools/drift/cli-version`](tools/drift/cli-version),
-and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (6 contracts / 68
+and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (7 contracts / 72
 cases). Install dependencies in `~/.vmodules` or as sibling
 checkouts.
 
@@ -161,13 +161,14 @@ make package                                  # reproducible source archive and 
 <details>
 <summary>Individual verification targets</summary>
 
-`make check-imports`, `make check-docs`, `make ext-probe`, `make fmt`, `make vet`, `make test`, `make lsan`, `make tsan`, `make lint`, `make drift-check`, `make drift-gate`, and `make bridge-provenance`.
+`make check-imports`, `make check-docs`, `make ext-probe`, `make fmt`, `make vet`, `make test`, `make coverage`, `make restart-check`, `make lsan`, `make tsan`, `make lint`, `make drift-check`, `make drift-gate`, and `make bridge-provenance`.
 
 </details>
 
 Shared CI in [`radoxv/.github`](https://github.com/radoxv/.github) runs docs
 checks, native Linux/Windows tests, Linux ASan/LSan/UBSan and TSan checks,
-`vlint`, and DRIFT schema validation. The mutation-backed DRIFT gate runs
+restart checks, fail-closed per-file V line coverage, `vlint`, and DRIFT schema
+validation. The mutation-backed DRIFT gate runs
 locally and on protected releases.
 
 ## Community & Support

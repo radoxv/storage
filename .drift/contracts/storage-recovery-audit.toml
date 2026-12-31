@@ -1,0 +1,69 @@
+drift = "0.3"
+id = "storage-recovery-audit"
+intent = "Retain exact MVCC pre-images across vacuum at a pinned recovery epoch, prevent WAL and journal inspection from losing live records, and audit the WAL page targets of a transaction without changing its commit semantics."
+
+[use]
+profile = "storage-api@1"
+
+[scope]
+surface = "storage-recovery-audit"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = [
+  "storage.v#vacuum", "storage.v#commit_internal", "store_audit.v", "mvcc/recovery.v",
+  "mvcc/mvcc.v#vacuum", "wal/inspection.v", "wal/wal.v#checkpoint", "journal/inspection.v",
+  "journal/journal.v#compact_before", "pages/bitmap.v",
+]
+
+[cases.recovery-pin-preserves-preimage]
+at = ["unit"]
+writes = []
+when.operation = "vacuum_pinned_epoch"
+when.text_arg = "before"
+when.text_extra = "after"
+then.text_output = "before"
+then.bool_output = false
+then.int_output = 1
+then.int_secondary = 40016
+
+[cases.wal-inspection-preserves-raw-image]
+at = ["unit"]
+writes = []
+when.operation = "checkpoint_pinned_wal"
+when.int_arg = 2
+then.error_code = "40315"
+then.bool_output = true
+then.bool_secondary = true
+then.int_output = 2
+
+[cases.journal-inspection-preserves-raw-image]
+at = ["unit"]
+writes = []
+when.operation = "compact_pinned_journal"
+when.int_arg = 2
+then.error_code = "40116"
+then.bool_output = true
+then.bool_secondary = true
+then.int_output = 2
+
+[cases.transaction-commit-audits-wal-page-targets]
+at = ["unit"]
+writes = []
+when.operation = "commit_and_audit"
+when.text_arg = "live"
+when.text_extra = "rolled-back"
+then.int_output = 1
+then.int_secondary = 0
+then.int_tertiary = 0
+then.items = [1]
+then.bool_output = false
+then.bool_secondary = true
+
+[approval]
+behavior_ref = "dr2b:9949d67ae858"
+assurance_ref = "dr2a:12f311806312"
+by = "Lukasz Radkiewicz"
+at = 2026-12-31T15:19:17Z
